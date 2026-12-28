@@ -1,4 +1,4 @@
-import { CacheHookResult, CacheSchemaType, SliceConfigType } from "./index.js";
+import { CacheHookResult, CacheSchemaType, SliceConfigType } from "./types.js";
 declare class CacheSlice {
     hooks: Record<string, (...keys: string[]) => Promise<CacheHookResult>>;
     schemas: CacheSchemaType;

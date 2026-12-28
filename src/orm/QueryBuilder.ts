@@ -1,6 +1,28 @@
+import type { FieldPacket } from "mysql2"
+
 import { db } from "@/core/orm/Database"
 import { Entity } from "@/core/orm/Entity"
+import { hydrateEntity } from "@/core/orm/Hydrator"
 import { EntityInterface, StdArray, StdConstructor, StdObject } from "@/core/types"
+
+/**
+ * Comparison accepted by QueryBuilder.where / andWhere / orWhere
+ * IN / NOT IN take a list; IS NULL / IS NOT NULL ignore the value
+ */
+export type WhereOperator =
+  | "="
+  | ">"
+  | "<"
+  | ">="
+  | "<="
+  | "!="
+  | "IS"
+  | "LIKE"
+  | "IN"
+  | "NOT IN"
+  | "IS NULL"
+  | "IS NOT NULL"
+  | "NOT LIKE"
 
 /**
  * QueryBuilder class
@@ -123,75 +145,55 @@ export class QueryBuilder {
     return `${safeLeft} ${operator} ${safeRight}`
   }
 
+  /**
+   * Builds one condition for where / andWhere / orWhere
+   * - IN / NOT IN: `col IN (?)` with the list as one parameter (an empty list: `1 = 0` / `1 = 1`)
+   * - IS NULL / IS NOT NULL: no parameter
+   * - otherwise: `col <test> ?`
+   * @private
+   */
+  private buildCondition(column: string, test: WhereOperator, value: unknown): string {
+    const safeColumn = this.sanitizeIdentifier(column)
+
+    if (test === "IS NULL" || test === "IS NOT NULL") {
+      return `${safeColumn} ${test}`
+    }
+
+    if (test === "IN" || test === "NOT IN") {
+      const list = Array.isArray(value) ? value : [value]
+      if (list.length === 0) return test === "IN" ? "1 = 0" : "1 = 1"
+      this.params.push(list)
+      return `${safeColumn} ${test} (?)`
+    }
+
+    this.params.push(value)
+    return `${safeColumn} ${test} ?`
+  }
+
   where = (
     column: string,
-    test:
-      | "="
-      | ">"
-      | "<"
-      | ">="
-      | "<="
-      | "!="
-      | "IS"
-      | "LIKE"
-      | "IN"
-      | "NOT IN"
-      | "IS NULL"
-      | "IS NOT NULL"
-      | "NOT LIKE",
-    value: string | number | boolean | null
+    test: WhereOperator,
+    value: string | number | boolean | null | readonly (string | number | boolean | null)[]
   ) => {
-    const safeColumn = this.sanitizeIdentifier(column)
-    this.sql += `WHERE ${safeColumn} ${test} ? `
-    this.params.push(value)
+    this.sql += `WHERE ${this.buildCondition(column, test, value)} `
     return this
   }
 
   andWhere = (
     column: string,
-    test:
-      | "="
-      | ">"
-      | "<"
-      | ">="
-      | "<="
-      | "!="
-      | "IS"
-      | "LIKE"
-      | "IN"
-      | "NOT IN"
-      | "IS NULL"
-      | "IS NOT NULL"
-      | "NOT LIKE",
-    value: string | number | boolean | null
+    test: WhereOperator,
+    value: string | number | boolean | null | readonly (string | number | boolean | null)[]
   ) => {
-    const safeColumn = this.sanitizeIdentifier(column)
-    this.sql += `AND ${safeColumn} ${test} ? `
-    this.params.push(value)
+    this.sql += `AND ${this.buildCondition(column, test, value)} `
     return this
   }
 
   orWhere = (
     column: string,
-    test:
-      | "="
-      | ">"
-      | "<"
-      | ">="
-      | "<="
-      | "!="
-      | "IS"
-      | "LIKE"
-      | "IN"
-      | "NOT IN"
-      | "IS NULL"
-      | "IS NOT NULL"
-      | "NOT LIKE",
-    value: string | number | boolean | null
+    test: WhereOperator,
+    value: string | number | boolean | null | readonly (string | number | boolean | null)[]
   ) => {
-    const safeColumn = this.sanitizeIdentifier(column)
-    this.sql += `OR ${safeColumn} ${test} ? `
-    this.params.push(value)
+    this.sql += `OR ${this.buildCondition(column, test, value)} `
     return this
   }
 
@@ -219,15 +221,56 @@ export class QueryBuilder {
     }
   }
 
-  execute = async () => {
+  /**
+   * Runs the query and answers mysql2's `[rows, fields]` pair (unchanged, for `const [rows] = await ...execute()`)
+   * With an entity class given to the constructor, the rows inside the pair are mapped to instances.
+   * To get the rows themselves, use fetch() / fetchOne().
+   * The rows are typed `unknown` unless given: `execute<BookRow[]>()`, or use `fetch<T>()`
+   * @template R - Type of the first element (rows, or the write result for INSERT / UPDATE / DELETE)
+   * @returns {Promise<[R, FieldPacket[]]>} - mysql2 result pair
+   */
+  execute = async <R = unknown>(): Promise<[R, FieldPacket[]]> => {
     const data = await db.query(this.sql, this.params)
-    if (data && this.entity && Array.isArray(data)) {
-      const entityClass = this.entity
-      return data.map((item: object) => {
-        if (typeof entityClass === "function") return new entityClass(item)
-        return item
-      })
+    if (Array.isArray(data) && Array.isArray(data[0]) && typeof this.entity === "function") {
+      return [this.mapRows(data[0] as StdArray, data[1]) as R, data[1]]
     }
-    return data
+    return data as unknown as [R, FieldPacket[]]
+  }
+
+  /**
+   * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any)
+   * Works after the builder methods and after raw(). Answers [] for a query that returns no rows (a write).
+   * @template R - Row type
+   * @returns {Promise<R[]>} - The rows
+   * @example
+   * const books = await new QueryBuilder().raw("SELECT * FROM book WHERE id IN (?)", [ids]).fetch<BookRow>()
+   * const users = await new QueryBuilder(User).selectFrom("user").where("role", "=", "ROLE_ADMIN").fetch<User>()
+   */
+  fetch = async <R = StdObject>(): Promise<R[]> => {
+    const [rows, fields] = (await db.query(this.sql, this.params)) as unknown as [unknown, unknown]
+    if (!Array.isArray(rows)) return []
+    return (typeof this.entity === "function" ? this.mapRows(rows as StdArray, fields) : rows) as R[]
+  }
+
+  /**
+   * Runs the query and answers its first row, or null (mapped to the entity class, if any)
+   * @template R - Row type
+   * @returns {Promise<R | null>} - First row or null
+   * @example
+   * const book = await new QueryBuilder().selectFrom("book").where("isbn", "=", isbn).fetchOne<BookRow>()
+   */
+  fetchOne = async <R = StdObject>(): Promise<R | null> => {
+    const rows = await this.fetch<R>()
+    return rows.length > 0 ? rows[0] : null
+  }
+
+  /**
+   * Maps raw rows to instances of the entity class (default property values, then the row's values; JSON columns
+   * answered as strings are parsed, see hydrateEntity)
+   * @private
+   */
+  private mapRows(rows: StdArray, fields?: unknown): StdArray {
+    const EntityClass = this.entity as unknown as new () => object
+    return rows.map((row) => hydrateEntity(EntityClass, row, fields))
   }
 }

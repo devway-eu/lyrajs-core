@@ -1,3 +1,25 @@
+import { inspect } from "node:util"
+
+/**
+ * Turns any value into printable text: strings as they are; an Error as its stack (its name and message in
+ * production); other objects as JSON (or inspected when they can't be serialized)
+ */
+const formatMessage = (value: unknown): string => {
+  if (typeof value === "string") return value
+  if (value instanceof Error) {
+    const production = process.env.NODE_ENV === "production" || process.env.NODE_ENV === "prod"
+    return !production && value.stack ? value.stack : `${value.name}: ${value.message}`
+  }
+  if (value !== null && typeof value === "object") {
+    try {
+      return JSON.stringify(value)
+    } catch {
+      return inspect(value, { depth: 4 })
+    }
+  }
+  return String(value)
+}
+
 /**
  * LyraConsoleClass
  * Enhanced console utility for styled terminal output
@@ -147,12 +169,13 @@ class LyraConsoleClass {
   /**
    * Logs general informational messages in white
    * Groups multiple strings together with optional icon prefix
-   * @param {...string[]} strings - Messages to log
+   * @param {...unknown[]} messages - Messages to log
    * @example
    * LyraConsole.log('Application started')
    * LyraConsole.log('Header', 'Detail 1', 'Detail 2')
    */
-  log(...strings: string[]): void {
+  log(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "white"
     const bg = ""
     const icon = "\u25ce"
@@ -185,12 +208,13 @@ class LyraConsoleClass {
   /**
    * Logs warning messages in yellow with warning icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Warning messages to display
+   * @param {...unknown[]} messages - Warning messages to display
    * @example
    * LyraConsole.warn('Deprecated method used')
    * LyraConsole.warn('Warning', 'Configuration missing', 'Using defaults')
    */
-  warn(...strings: string[]): void {
+  warn(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "yellow"
     const bg = ""
     const icon = "\u26a0"
@@ -223,12 +247,13 @@ class LyraConsoleClass {
   /**
    * Logs error messages in red with error icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Error messages to display
+   * @param {...unknown[]} messages - Error messages to display
    * @example
    * LyraConsole.error('Database connection failed')
    * LyraConsole.error('Error', 'Invalid credentials', 'Please check your settings')
    */
-  error(...strings: string[]): void {
+  error(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "red"
     const bg = ""
     const icon = "\u2717"
@@ -260,12 +285,13 @@ class LyraConsoleClass {
   /**
    * Logs informational messages in blue with info icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Informational messages to display
+   * @param {...unknown[]} messages - Informational messages to display
    * @example
    * LyraConsole.info('Server running on port 3000')
    * LyraConsole.info('Info', 'Connected to database', 'Migrations applied')
    */
-  info(...strings: string[]): void {
+  info(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "blue"
     const bg = ""
     const icon = "\u2139"
@@ -297,12 +323,13 @@ class LyraConsoleClass {
   /**
    * Logs success messages in green with checkmark icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Success messages to display
+   * @param {...unknown[]} messages - Success messages to display
    * @example
    * LyraConsole.success('Migration completed successfully')
    * LyraConsole.success('Success', 'All tests passed', 'Build completed')
    */
-  success(...strings: string[]): void {
+  success(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "green"
     const bg = ""
     const icon = "\u2713"
@@ -334,12 +361,13 @@ class LyraConsoleClass {
   /**
    * Logs debug messages in magenta with gear icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Debug messages to display
+   * @param {...unknown[]} messages - Debug messages to display
    * @example
    * LyraConsole.debug('Query executed: SELECT * FROM users')
    * LyraConsole.debug('Debug', 'Variable value:', 'x = 42')
    */
-  debug(...strings: string[]): void {
+  debug(...messages: unknown[]): void {
+    const strings = messages.map(formatMessage)
     const fg = "magenta"
     const bg = ""
     const icon = "\u2699"
@@ -372,7 +400,7 @@ class LyraConsoleClass {
   /**
    * Logs assertion messages in cyan with exclamation icon
    * Groups multiple strings together when provided
-   * @param {...string[]} strings - Assertion messages to display
+   * @param {...unknown[]} messages - Assertion messages to display
    * @example
    * LyraConsole.assert('Value should not be null')
    * LyraConsole.assert('Assertion', 'Expected: 10', 'Actual: 5')

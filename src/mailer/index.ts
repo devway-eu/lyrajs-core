@@ -30,8 +30,12 @@ class Mailer {
    * const mail = new Mail('user@example.com', 'Subject', '<p>Body</p>')
    * await mailer.send(mail)
    */
+  /**
+   * Sends a mail
+   * @returns nodemailer's info (messageId, accepted, rejected, envelope...)
+   */
   public async send(mail: Mail) {
-    await this.transporter.sendMail(mail)
+    return this.transporter.sendMail(mail instanceof Mail ? mail.toMessage() : mail)
   }
 
   /**
@@ -57,7 +61,7 @@ class Mailer {
    */
   public async sendBulk() {
     for (const mail of this.mails) {
-      await this.transporter.sendMail(mail)
+      await this.send(mail)
     }
     this.mails = []
   }

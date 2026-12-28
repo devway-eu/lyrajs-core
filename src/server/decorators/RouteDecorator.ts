@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import {HttpMethod, Middleware} from '../serverTypes';
+import {HttpMethod, Middleware, RouteUploadOptions} from '../serverTypes';
 
 const ROUTE_PREFIX_KEY = Symbol('routePrefix');
 const ROUTES_KEY = Symbol('routes');
@@ -15,6 +15,8 @@ export interface RouteMetadata {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 
 /** Route decorator options for class-level routing */
@@ -30,6 +32,8 @@ export interface MethodRouteOptions {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 
 /** Combined route options type */
@@ -55,7 +59,8 @@ export function Route(options: RouteOptions): ClassDecorator | MethodDecorator {
                 methodName: propertyKey.toString(),
                 middlewares: options.middlewares,
                 resolve: options.resolve,
-                parserType: options.parserType
+                parserType: options.parserType,
+                upload: options.upload
             });
 
             Reflect.defineMetadata(ROUTES_KEY, routes, constructor);
@@ -77,6 +82,8 @@ export interface HttpMethodOptions {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 
 /**
@@ -87,7 +94,7 @@ export interface HttpMethodOptions {
 export function Get(options?: string | HttpMethodOptions): MethodDecorator {
     const opts = typeof options === 'string'
         ? { path: options, method: 'GET' as HttpMethod }
-        : { path: options?.path || '', method: 'GET' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType };
+        : { path: options?.path || '', method: 'GET' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType, upload: options?.upload };
     return Route(opts) as MethodDecorator;
 }
 
@@ -99,7 +106,7 @@ export function Get(options?: string | HttpMethodOptions): MethodDecorator {
 export function Post(options?: string | HttpMethodOptions): MethodDecorator {
     const opts = typeof options === 'string'
         ? { path: options, method: 'POST' as HttpMethod }
-        : { path: options?.path || '', method: 'POST' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType };
+        : { path: options?.path || '', method: 'POST' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType, upload: options?.upload };
     return Route(opts) as MethodDecorator;
 }
 
@@ -111,7 +118,7 @@ export function Post(options?: string | HttpMethodOptions): MethodDecorator {
 export function Put(options?: string | HttpMethodOptions): MethodDecorator {
     const opts = typeof options === 'string'
         ? { path: options, method: 'PUT' as HttpMethod }
-        : { path: options?.path || '', method: 'PUT' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType };
+        : { path: options?.path || '', method: 'PUT' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType, upload: options?.upload };
     return Route(opts) as MethodDecorator;
 }
 
@@ -123,7 +130,7 @@ export function Put(options?: string | HttpMethodOptions): MethodDecorator {
 export function Delete(options?: string | HttpMethodOptions): MethodDecorator {
     const opts = typeof options === 'string'
         ? { path: options, method: 'DELETE' as HttpMethod }
-        : { path: options?.path || '', method: 'DELETE' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType };
+        : { path: options?.path || '', method: 'DELETE' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType, upload: options?.upload };
     return Route(opts) as MethodDecorator;
 }
 
@@ -135,7 +142,7 @@ export function Delete(options?: string | HttpMethodOptions): MethodDecorator {
 export function Patch(options?: string | HttpMethodOptions): MethodDecorator {
     const opts = typeof options === 'string'
         ? { path: options, method: 'PATCH' as HttpMethod }
-        : { path: options?.path || '', method: 'PATCH' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType };
+        : { path: options?.path || '', method: 'PATCH' as HttpMethod, middlewares: options?.middlewares, resolve: options?.resolve, parserType: options?.parserType, upload: options?.upload };
     return Route(opts) as MethodDecorator;
 }
 

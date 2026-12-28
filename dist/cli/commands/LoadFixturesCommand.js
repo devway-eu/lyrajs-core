@@ -2,11 +2,13 @@ import "reflect-metadata";
 import fs from "fs";
 import * as process from "node:process";
 import path from "path";
-import { db } from "../../orm/Database.js";
+import { pathToFileURL } from "url";
 import { LyraConsole } from "../../console/LyraConsole.js";
+import { logger } from "../../logger/index.js";
+import { db } from "../../orm/Database.js";
 import { DIContainer } from "../../server/DIContainer.js";
-import { Service } from "../../server/Service.js";
-import { Repository as RepositoryBase } from "../../orm/Repository.js";
+import { diDiscoveryFromConfig, discoverInjectables, registerBuiltIns } from "../../server/injectableDiscovery.js";
+import { shutdown } from "../../server/LyraServer.js";
 /**
  * LoadFixturesCommand class
  * Loads fixture data into the database
@@ -14,21 +16,37 @@ import { Repository as RepositoryBase } from "../../orm/Repository.js";
  */
 export class LoadFixturesCommand {
     /**
-     * Executes the load fixtures command
-     * Truncates all entity tables and loads fixture data
+     * Executes the load fixtures command: run(), then closes the database pool and Redis and exits (0, or 1 with the
+     * error printed)
      * @returns {Promise<void>}
      */
     async execute() {
+        var _a;
+        let code = 0;
+        try {
+            await this.run();
+            LyraConsole.success("Fixtures loaded");
+        }
+        catch (error) {
+            code = 1;
+            LyraConsole.error(error instanceof Error ? ((_a = error.stack) !== null && _a !== void 0 ? _a : error.message) : String(error));
+        }
+        await shutdown();
+        process.exit(code);
+    }
+    /**
+     * Empties the entity tables, then loads the fixtures in dependency order, with the app's services, repositories
+     * and built-ins injected (the app's "di discovery" rule: config/parameters.yaml di_discovery, default "legacy")
+     * @returns {Promise<void>}
+     * @throws {Error} - A failing truncate or fixture, a dependency cycle or a missing dependency
+     */
+    async run() {
         await this.emptyDatabase();
-        // Initialize DI Container and load dependencies
         const diContainer = await this.initializeDIContainer();
         const fixtures = await this.getFixtures();
-        // Inject dependencies into each fixture
-        for (const fixture of fixtures) {
-            this.injectDependencies(fixture, diContainer);
-        }
-        const orderedFixtures = this.orderFixturesByDependencies(fixtures);
-        for (const fixture of orderedFixtures) {
+        for (const fixture of fixtures)
+            diContainer.injectIntoController(fixture);
+        for (const fixture of this.orderFixturesByDependencies(fixtures)) {
             if (typeof fixture.load === "function") {
                 LyraConsole.info(`Loading fixture: ${fixture.constructor.name}`);
                 await fixture.load();
@@ -37,41 +55,49 @@ export class LoadFixturesCommand {
                 LyraConsole.error(`Fixture ${fixture.constructor.name} does not have a load method`);
             }
         }
-        LyraConsole.success("Fixtures loaded");
-        process.exit(0);
     }
     /**
-     * Empties all entity tables in the database
-     * Disables foreign key checks, truncates tables, then re-enables checks
+     * Empties all entity tables. FOREIGN_KEY_CHECKS is a session variable: it and the truncates run on one connection
+     * (on the pool they could land on different ones), and it is switched back on whatever happens
      * @returns {Promise<void>}
      */
     async emptyDatabase() {
-        const entities = await this.getEntities();
-        await db.query(`SET FOREIGN_KEY_CHECKS = 0`);
-        for (const entity of entities.reverse()) {
-            const table = Reflect.getMetadata("entity:table", entity) || entity.constructor.name.toLowerCase();
-            await db.query("TRUNCATE TABLE `" + table + "`");
+        const entities = await this.getEntityClasses();
+        const connection = await db.getConnection();
+        try {
+            await connection.query("SET FOREIGN_KEY_CHECKS = 0");
+            try {
+                for (const EntityClass of entities.reverse()) {
+                    const table = Reflect.getMetadata("entity:table", EntityClass) || EntityClass.name.toLowerCase();
+                    await connection.query("TRUNCATE TABLE `" + table + "`");
+                }
+            }
+            finally {
+                await connection.query("SET FOREIGN_KEY_CHECKS = 1");
+            }
         }
-        await db.query(`SET FOREIGN_KEY_CHECKS = 1`);
+        finally {
+            connection.release();
+        }
     }
     /**
-     * Retrieves all entity instances from the entity folder
-     * @returns {Promise<Entity<T>[]>} - Array of entity instances
+     * The entity classes of src/entity (each file exports a class named after it)
+     * @returns {Promise<Function[]>}
      */
-    async getEntities() {
+    async getEntityClasses() {
         const entities = [];
         const entityFolder = path.join(process.cwd(), "src", "entity");
-        const files = fs.readdirSync(entityFolder).filter((f) => f.endsWith(".ts") && !f.endsWith("~"));
+        if (!fs.existsSync(entityFolder))
+            return entities;
+        const files = fs.readdirSync(entityFolder).filter((f) => /\.(ts|js)$/.test(f) && !f.endsWith(".d.ts"));
         for (const file of files) {
-            const modulePath = path.join(entityFolder, file);
-            const entityModule = await import(`file://${modulePath}`);
-            const className = file.replace(".ts", "");
+            const entityModule = await import(pathToFileURL(path.join(entityFolder, file)).href);
+            const className = file.replace(/\.(ts|js)$/, "");
             const EntityClass = entityModule[className];
             if (!EntityClass) {
                 throw new Error(`Class ${className} not exported correctly in ${file}`);
             }
-            const instance = new EntityClass();
-            entities.push(instance);
+            entities.push(EntityClass);
         }
         return entities;
     }
@@ -86,31 +112,42 @@ export class LoadFixturesCommand {
             LyraConsole.error("No fixtures folder found at src/fixtures");
             return fixtures;
         }
-        const files = fs.readdirSync(fixturesFolder).filter((f) => f.endsWith(".ts") && !f.endsWith("~"));
+        const files = fs.readdirSync(fixturesFolder).filter((f) => /\.(ts|js)$/.test(f) && !f.endsWith(".d.ts"));
         for (const file of files) {
-            const modulePath = path.join(fixturesFolder, file);
-            const fixtureModule = await import(`file://${modulePath}`);
-            const className = file.replace(".ts", "");
+            const fixtureModule = await import(pathToFileURL(path.join(fixturesFolder, file)).href);
+            const className = file.replace(/\.(ts|js)$/, "");
             const FixtureClass = fixtureModule[className];
             if (!FixtureClass) {
                 throw new Error(`Class ${className} not exported correctly in ${file}`);
             }
-            const instance = new FixtureClass();
-            fixtures.push(instance);
+            fixtures.push(new FixtureClass());
         }
         return fixtures;
     }
     /**
-     * Initializes the DI Container with all dependencies
-     * Automatically detects and registers common third-party libraries
+     * The app's container: services and repositories discovered with the app's rule, the built-ins (logger, mailer,
+     * fileManager, multipartParser), and bcrypt / jsonwebtoken when installed
      * @returns {Promise<DIContainer>}
      */
     async initializeDIContainer() {
+        var _a;
         const diContainer = new DIContainer();
-        // Auto-register common third-party libraries if available
         await this.registerThirdPartyLibraries(diContainer);
-        // Load services and repositories
-        await this.loadServicesAndRepositories(diContainer);
+        const mode = (_a = diDiscoveryFromConfig()) !== null && _a !== void 0 ? _a : "legacy";
+        const implicit = [];
+        const discovery = { mode, onImplicit: (i) => implicit.push(i) };
+        await discoverInjectables(diContainer, "src/services", "service", discovery);
+        await discoverInjectables(diContainer, "src/repository", "repository", discovery);
+        registerBuiltIns(diContainer);
+        diContainer.injectAll();
+        if (implicit.length > 0) {
+            // One line for the whole run (the app warns per class)
+            const names = implicit.map((i) => `${i.ClassType.name} (${i.file})`).join(", ");
+            logger.warn(`${implicit.length} class${implicit.length > 1 ? "es are" : " is"} injected only because ${implicit.length > 1 ? "their files export them" : "its file exports it"} ` +
+                `(deprecated, "di discovery" legacy): ${names}. di_discovery: "strict" in config/parameters.yaml (or ` +
+                `app.setSetting("di discovery", "strict")) injects only classes named after their file, extending Service / ` +
+                `Repository or marked @Injectable(); 3.0 will make it the default.`);
+        }
         return diContainer;
     }
     /**
@@ -119,113 +156,19 @@ export class LoadFixturesCommand {
      * @returns {Promise<void>}
      */
     async registerThirdPartyLibraries(diContainer) {
-        // Try to register bcrypt
         try {
             const bcrypt = await import("bcrypt");
             diContainer.registerInstance("bcrypt", bcrypt.default || bcrypt, "service");
         }
-        catch (error) {
+        catch (_a) {
             // bcrypt not installed, skip
         }
-        // Try to register jsonwebtoken
         try {
             const jwt = await import("jsonwebtoken");
             diContainer.registerInstance("jwt", jwt.default || jwt, "service");
         }
-        catch (error) {
+        catch (_b) {
             // jwt not installed, skip
-        }
-    }
-    /**
-     * Loads and registers all services and repositories from the project
-     * @param {DIContainer} diContainer - DI container instance
-     * @returns {Promise<void>}
-     */
-    async loadServicesAndRepositories(diContainer) {
-        await this.autoDiscoverInjectables(diContainer, "src/services", "service");
-        await this.autoDiscoverInjectables(diContainer, "src/repository", "repository");
-        diContainer.injectAll();
-    }
-    /**
-     * Auto-discover and register services or repositories from a directory
-     * @param {DIContainer} diContainer - DI container instance
-     * @param {string} dirPath - Directory path to scan
-     * @param {'service' | 'repository'} expectedType - Type of injectable
-     * @returns {Promise<void>}
-     */
-    async autoDiscoverInjectables(diContainer, dirPath, expectedType) {
-        const absolutePath = path.resolve(process.cwd(), dirPath);
-        if (!fs.existsSync(absolutePath)) {
-            return;
-        }
-        const files = this.getAllFiles(absolutePath, [".ts", ".js"]);
-        for (const file of files) {
-            try {
-                const fileUrl = `file://${file.replace(/\\/g, "/")}`;
-                const module = await import(fileUrl);
-                for (const key in module) {
-                    const exportedItem = module[key];
-                    if (typeof exportedItem === "function" && exportedItem.prototype) {
-                        const isService = this.extendsClass(exportedItem, Service);
-                        const isRepository = this.extendsClass(exportedItem, RepositoryBase);
-                        if ((expectedType === "service" && isService) || (expectedType === "repository" && isRepository)) {
-                            // Mark as injectable if not already
-                            if (!Reflect.getMetadata("injectable", exportedItem)) {
-                                Reflect.defineMetadata("injectable", true, exportedItem);
-                                Reflect.defineMetadata("injectableType", expectedType, exportedItem);
-                            }
-                            diContainer.register(exportedItem);
-                        }
-                    }
-                }
-            }
-            catch (error) {
-                // Skip files that can't be imported
-            }
-        }
-    }
-    /**
-     * Inject services and repositories into a fixture instance
-     * @param {any} fixture - Fixture instance
-     * @param {DIContainer} diContainer - DI Container instance
-     * @returns {void}
-     */
-    injectDependencies(fixture, diContainer) {
-        diContainer.injectIntoController(fixture);
-    }
-    /**
-     * Get all files recursively from a directory
-     * @param {string} dirPath - Directory path
-     * @param {string[]} extensions - File extensions to include
-     * @returns {string[]} - Array of file paths
-     */
-    getAllFiles(dirPath, extensions) {
-        const files = [];
-        const items = fs.readdirSync(dirPath);
-        for (const item of items) {
-            const fullPath = path.join(dirPath, item);
-            const stat = fs.statSync(fullPath);
-            if (stat.isDirectory()) {
-                files.push(...this.getAllFiles(fullPath, extensions));
-            }
-            else if (extensions.some((ext) => item.endsWith(ext))) {
-                files.push(fullPath);
-            }
-        }
-        return files;
-    }
-    /**
-     * Check if a class extends a specific base class
-     * @param {any} ClassType - Class to check
-     * @param {any} BaseClass - Base class to check against
-     * @returns {boolean} - True if ClassType extends BaseClass
-     */
-    extendsClass(ClassType, BaseClass) {
-        try {
-            return ClassType.prototype instanceof BaseClass;
-        }
-        catch (_a) {
-            return false;
         }
     }
     /**

@@ -201,6 +201,8 @@ export declare class SchemaDiffResult implements SchemaDiff {
     foreignKeysToAdd: any[];
     /** Foreign keys to be dropped */
     foreignKeysToRemove: any[];
+    /** Foreign keys dropped around changed columns and added back (see SchemaDiff) */
+    foreignKeysAroundColumnChanges: any[];
     /**
      * Checks if there are no schema changes
      * @returns {boolean} True if no changes detected, false otherwise
@@ -212,7 +214,8 @@ export declare class SchemaDiffResult implements SchemaDiff {
     isEmpty(): boolean;
     /**
      * Checks if any changes are destructive
-     * Destructive changes include table/column drops that cause data loss
+     * Destructive changes include table/column drops that cause data loss,
+     * and dropped unique indexes whose uniqueness no other index enforces, and narrowing column changes
      * When true, automatic backup should be created before migration
      * @returns {boolean} True if migration contains destructive operations
      * @example

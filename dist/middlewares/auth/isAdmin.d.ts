@@ -1,15 +1,15 @@
-import { NextFunction, Request, Response } from "../../server/index.js";
 /**
  * Admin authorization middleware
- * Verifies that the authenticated user has admin role (ROLE_ADMIN)
- * Returns 401 if not authenticated, 403 if authenticated but not admin
- * @param {Request} req - Express request object with user property
- * @param {Response} res - Express response object
- * @param {NextFunction} next - Express next function
+ * Verifies that the authenticated user has ROLE_ADMIN, directly or through security.yaml role_hierarchy
+ * (e.g. ROLE_SUPER_ADMIN: ROLE_ADMIN)
+ * Throws UnauthorizedException (401) if not authenticated, ForbiddenException (403) if not admin
+ * Same as requireRole("ROLE_ADMIN")
+ * @throws {UnauthorizedException} - When no user is authenticated
+ * @throws {ForbiddenException} - When the user doesn't have ROLE_ADMIN
  * @example
  * import { isAdmin } from '@lyra-js/core'
  * app.delete('/users/:id', isAdmin, (req, res) => {
  *   // Only admins can access this
  * })
  */
-export declare const isAdmin: (req: Request, res: Response, next: NextFunction) => void;
+export declare const isAdmin: (req: import("../../index.js").Request, _res: import("../../index.js").Response, next: import("../../index.js").NextFunction) => void;

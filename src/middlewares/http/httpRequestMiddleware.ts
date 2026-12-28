@@ -1,78 +1,42 @@
 import { NextFunction, Request, Response } from "@/core/server"
 
-import { MethodNotAllowedException, NotFoundException } from "@/core/errors"
 import { AccessControl } from "@/core/security"
-import { RouterHelper } from "@/core/security"
-import { getUserRepository } from "@/core/loader"
 
 /**
- * Helper function to match route patterns with parameters
- * Converts Express-style route patterns to regex for matching
- * @param {string} pattern - Route pattern (e.g., "/user/:id")
- * @param {string} path - Actual request path (e.g., "/user/123")
- * @returns {boolean} - True if path matches pattern
- * @private
- * @example
- * matchRoute('/user/:id', '/user/123') // true
- * matchRoute('/user/:id', '/posts/123') // false
+ * The token of a request: cookie `Token` first, then `Authorization: Bearer`
  */
-const matchRoute = (pattern: string, path: string): boolean => {
-  // Convert route pattern to regex (e.g., "/user/:id" -> /^\/user\/[^\/]+$/)
-  const regexPattern = pattern
-    .replace(/:[^/]+/g, '[^/]+') // Replace :param with regex
-    .replace(/\//g, '\\/') // Escape slashes
-  const regex = new RegExp(`^${regexPattern}$`)
-  return regex.test(path)
+export const tokenOf = (req: Request): string | undefined => {
+  const cookie = req.cookies?.Token
+  if (cookie) return cookie
+  const authHeader = req.headers.authorization
+  return authHeader && authHeader.startsWith("Bearer ") ? authHeader.substring(7) : undefined
 }
 
 /**
- * HTTP request middleware
- * Authenticates users by extracting and validating JWT tokens
- * Supports both cookie-based (Token) and header-based (Authorization: Bearer) authentication
- * Sets req.user if valid token found, otherwise sets to null
- * Does not reject unauthenticated requests (use isAuthenticated middleware for that)
- * @param {Request} req - Express request object
- * @param {Response} res - Express response object
- * @param {NextFunction} next - Express next function
- * @example
- * import { httpRequestMiddleware } from '@lyra-js/core'
- * app.use(httpRequestMiddleware) // Should be early in middleware chain
+ * Authentication middleware (global)
+ * Sets `req.user` (or null) and `req.auth = { claims }` from the request's token, through
+ * AccessControl.authenticateToken: the token verified, its user loaded, the app's checks applied
+ * (app.useAuthChecks). A refused token counts as signed out; when a check (or the user lookup) fails, the request is
+ * answered 503 (ServiceUnavailableException), so clients keep their session and retry.
+ * @param {Request} req - Request object
+ * @param {Response} _res - Response object
+ * @param {NextFunction} next - Next function
  */
-export const httpRequestMiddleware = async (req: Request, res: Response, next: NextFunction) => {
+export const httpRequestMiddleware = async (req: Request, _res: Response, next: NextFunction) => {
+  req.user = null
+  req.auth = undefined
+
+  const token = tokenOf(req)
+  if (!token) return next()
+
   try {
-    // Try to get authenticated user (don't throw error if not authenticated)
-    req.user = null
-
-    // Try to get token from cookies first, then from Authorization header
-    let token = req.cookies?.Token
-    if (!token) {
-      const authHeader = req.headers.authorization
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        token = authHeader.substring(7)
-      }
+    const authentication = await AccessControl.authenticateToken(token, req)
+    if (authentication) {
+      req.user = authentication.user
+      req.auth = { claims: authentication.claims }
     }
-
-    if (token) {
-      try {
-        const UserRepositoryClass = await getUserRepository()
-        if (UserRepositoryClass) {
-          const userRepository = new UserRepositoryClass()
-          const decoded = AccessControl.isTokenValid(token)
-          if (decoded?.id) {
-            const user = await userRepository.find(decoded.id)
-            if (user) {
-              req.user = user
-            }
-          }
-        }
-      } catch (error) {
-        // Token invalid/expired or user not found - silently continue
-        req.user = null
-      }
-    }
-
     next()
   } catch (error) {
-    next(error)
+    next(error) // ServiceUnavailableException (503)
   }
 }

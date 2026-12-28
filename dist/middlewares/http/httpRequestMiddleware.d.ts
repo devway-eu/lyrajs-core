@@ -1,15 +1,16 @@
 import { NextFunction, Request, Response } from "../../server/index.js";
 /**
- * HTTP request middleware
- * Authenticates users by extracting and validating JWT tokens
- * Supports both cookie-based (Token) and header-based (Authorization: Bearer) authentication
- * Sets req.user if valid token found, otherwise sets to null
- * Does not reject unauthenticated requests (use isAuthenticated middleware for that)
- * @param {Request} req - Express request object
- * @param {Response} res - Express response object
- * @param {NextFunction} next - Express next function
- * @example
- * import { httpRequestMiddleware } from '@lyra-js/core'
- * app.use(httpRequestMiddleware) // Should be early in middleware chain
+ * The token of a request: cookie `Token` first, then `Authorization: Bearer`
  */
-export declare const httpRequestMiddleware: (req: Request, res: Response, next: NextFunction) => Promise<void>;
+export declare const tokenOf: (req: Request) => string | undefined;
+/**
+ * Authentication middleware (global)
+ * Sets `req.user` (or null) and `req.auth = { claims }` from the request's token, through
+ * AccessControl.authenticateToken: the token verified, its user loaded, the app's checks applied
+ * (app.useAuthChecks). A refused token counts as signed out; when a check (or the user lookup) fails, the request is
+ * answered 503 (ServiceUnavailableException), so clients keep their session and retry.
+ * @param {Request} req - Request object
+ * @param {Response} _res - Response object
+ * @param {NextFunction} next - Next function
+ */
+export declare const httpRequestMiddleware: (req: Request, _res: Response, next: NextFunction) => Promise<void>;

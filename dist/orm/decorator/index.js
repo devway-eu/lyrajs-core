@@ -1,8 +1,21 @@
 import "reflect-metadata";
-export function Table() {
+/**
+ * Marks a class as an entity (table named after the class, lowercased)
+ * @param {TableOptions} [options] - Composite indexes, built into migrations
+ * @example
+ * @Table({ unique: [["requester", "addressee"]] })
+ * export class Contact extends Entity<Contact> { ... }
+ */
+export function Table(options = {}) {
     return (target) => {
+        var _a, _b;
         const tableName = Reflect.getMetadata("entity:table", target) || target.name.toLowerCase();
         Reflect.defineMetadata("entity:table", tableName, target);
+        const declared = [
+            ...((_a = options === null || options === void 0 ? void 0 : options.unique) !== null && _a !== void 0 ? _a : []).map((declaration) => ({ declaration, unique: true })),
+            ...((_b = options === null || options === void 0 ? void 0 : options.indexes) !== null && _b !== void 0 ? _b : []).map((declaration) => ({ declaration, unique: false }))
+        ];
+        Reflect.defineMetadata("entity:indexes", declared, target);
     };
 }
 export function Column(config) {

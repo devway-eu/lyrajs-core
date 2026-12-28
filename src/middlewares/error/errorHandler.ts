@@ -30,25 +30,31 @@ const getErrorMessage = (error: HttpException): string => {
 }
 
 /**
- * Logs error details to the console and file
- * Includes request metadata and stack trace in non-production environments
- * Uses the Logger class for centralized logging
+ * Logs an error answer to the console and the log file (same rule for both)
+ * - 4xx (expected refusals: 401, 403, 404, 429...): one warning line, no stack
+ * - 5xx: error line with User-Agent and IP, then the stack (outside production)
  * @param {HttpException} error - The error object
- * @param {Request} req - Express request object
+ * @param {number} status - The status the request is answered with
+ * @param {Request} req - Request object
  * @private
  */
-const logError = (error: HttpException, req: Request): void => {
+const logError = (error: HttpException, status: number, req: Request): void => {
   const timestamp = new Date().toISOString()
   const method = req.method
-  const path = req.url || "unknown"
+  const path = req.originalUrl || req.url || "unknown"
+  const message = error?.message || String(error)
+  const line = `[${timestamp}] ${method} ${path} - ${status} - ${message}`
+
+  if (status < 500) {
+    logger.warn(line)
+    return
+  }
+
   const userAgent = req.headers["user-agent"] || "unknown"
-  const ip = req.socket.remoteAddress || "unknown"
+  const ip = req.ip || req.socket?.remoteAddress || "unknown"
+  logger.error(`${line} | User-Agent: ${userAgent} | IP: ${ip}`)
 
-  const errorMessage = `[${timestamp}] ${method} ${path} - ${error.status} - ${error.message} | User-Agent: ${userAgent} | IP: ${ip}`
-
-  logger.error(errorMessage)
-
-  if (!isProduction() && error.stack) {
+  if (!isProduction() && error?.stack) {
     logger.error(`Stack: ${error.stack}`)
   }
 }
@@ -69,7 +75,7 @@ export const errorHandler = async (error: HttpExceptionType, req: Request, res: 
   const httpError = error as HttpException
   const status = httpError.status || 500
 
-  logError(httpError, req)
+  logError(httpError, status, req)
 
   // Don't send response if headers were already sent
   if (res.headersSent) {
@@ -133,6 +139,11 @@ export const errorHandler = async (error: HttpExceptionType, req: Request, res: 
   const requestId = req.headers["x-request-id"] as string
   if (requestId) {
     errorResponse.requestId = requestId
+  }
+
+  const retryAfter = (httpError as { retryAfter?: unknown }).retryAfter
+  if (typeof retryAfter === "number" && Number.isFinite(retryAfter)) {
+    errorResponse.retryAfter = retryAfter
   }
 
   res.status(status).json(errorResponse)

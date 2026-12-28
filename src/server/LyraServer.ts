@@ -18,7 +18,6 @@ import {
   Middleware,
   MiddlewareRoute,
   multipartMiddleware,
-  MultipartParser,
   NextFunction,
   optionsHandler,
   ParamMetadata,
@@ -27,15 +26,24 @@ import {
   Response,
   RouteHandler,
   RouteParams,
-  Routes
+  Routes,
+  Service,
+  UseOptions
 } from '@/core/server';
+import type {AppRouteOptions, RouteUploadOptions} from './serverTypes';
+import {db} from '@/core/orm/Database';
+import {CORS_MIDDLEWARE} from './middlewares/cors';
+import {MIME_TYPES as SHARED_MIME_TYPES, sendFile as sendFileResponse, streamResponse} from './fileResponse';
+import {PayloadTooLargeException, ValidationException} from '@/core/errors';
+import {AccessControl, AuthChecks} from '@/core/security/AccessControl';
+import {Repository as RepositoryBase} from '@/core/orm';
 import {SSRConfig, TemplateRenderer} from '@/core/ssr';
-import {parseXML, serializeToXML} from './xmlParser';
+import {parseXML, serializeToXML, XmlDtdError} from './xmlParser';
 import {Scheduler, SchedulerOptions} from '@/core/scheduler';
 import {logger as loggerSingleton} from '@/core/logger';
-import {mailer} from '@/core/mailer';
-import {FileManager} from "@/core/services";
-import {CacheAccessor, cacheAccessor} from "@/core/cacheManager/CacheAccessor";
+import {compileTrust, resolveClientIp, TrustFunction, TrustProxySetting} from './clientIp';
+import {DiDiscovery, diDiscoveryFromConfig, discoverInjectables, ImplicitInjectable, registerBuiltIns} from './injectableDiscovery';
+import {CacheAccessor, cacheAccessor, CacheManagerOptions} from "@/core/cacheManager/CacheAccessor";
 import {LyraConsole} from "@/core/console/LyraConsole";
 
 /** Main HTTP server class with routing, middleware, and dependency injection */
@@ -51,6 +59,19 @@ class LyraServer {
     private controllersLoaded: boolean = false;
     private servicesRegistered: boolean = false;
     private schedulerEnabled: boolean = false;
+
+    /** Compiled `trust proxy` setting (see clientIp.ts) */
+    private trustProxy: TrustFunction = compileTrust(false);
+    /** The HTTP server listen() started, and its open connections (for close()) */
+    private httpServer: http.Server | null = null;
+    private connections = new Set<import('net').Socket>();
+    private closing: Promise<void> | null = null;
+    /** The legacy res.send() deprecation is logged once per process */
+    private static warnedLegacySend = false;
+    /** Classes warned as injected only because they are exported (once per class) */
+    private static warnedDiscovery = new Set<Function>();
+    /** The "proxy header while trust proxy is off" warning is logged once per process */
+    private static warnedUntrustedProxyHeader = false;
 
     constructor() {
         this.diContainer = new DIContainer();
@@ -74,14 +95,23 @@ class LyraServer {
 
         // Default settings
         this.settings.set('trust proxy', false);
+        this.settings.set('client ip header', 'x-forwarded-for');
+        // config/parameters.yaml di_discovery (read by fixtures:load too), else the 2.6 default
+        this.settings.set('di discovery', diDiscoveryFromConfig() ?? 'legacy');
+        this.settings.set('strict routing', true);
+        this.settings.set('send', 'legacy');
+        this.settings.set('upload max size', '50mb');
+        this.settings.set('upload max file size', '20mb');
+        this.settings.set('upload max files', 20);
         this.settings.set('request max size', '10mb');
 
         // Register global middlewares (run before routing)
-        this.middlewares.push({ path: '', middleware: optionsHandler() });
-        this.middlewares.push({ path: '', middleware: logger });
-        this.middlewares.push({ path: '', middleware: httpRequestMiddleware as Middleware });
-        this.middlewares.push({ path: '', middleware: accessMiddleware as Middleware });
-        this.middlewares.push({ path: '', middleware: multipartMiddleware as Middleware });
+        // Named, so apps can place their own around them (app.use(mw, { after: "accessMiddleware" }))
+        this.middlewares.push({ path: '', middleware: optionsHandler(), name: 'optionsHandler' });
+        this.middlewares.push({ path: '', middleware: logger, name: 'logger' });
+        this.middlewares.push({ path: '', middleware: httpRequestMiddleware as Middleware, name: 'httpRequestMiddleware' });
+        this.middlewares.push({ path: '', middleware: accessMiddleware as Middleware, name: 'accessMiddleware' });
+        this.middlewares.push({ path: '', middleware: multipartMiddleware as Middleware, name: 'multipartMiddleware' });
     }
 
     /**
@@ -90,11 +120,32 @@ class LyraServer {
      * @param {any} value - Setting value
      * @returns {this} - Server instance for chaining
      * @example
-     * app.setSetting('trust proxy', true)
+     * app.setSetting('trust proxy', 1)              // behind one proxy (nginx): client IP from X-Forwarded-For
+     * app.setSetting('trust proxy', 'loopback')     // proxies on this machine
+     * app.setSetting('client ip header', 'x-real-ip') // a proxy that sets X-Real-IP instead
      * app.setSetting('request max size', '50mb')
      * app.setSetting('ssr', { engine: 'ejs', templates: './templates' })
      */
     setSetting(key: string, value: any): this {
+        // Checked here, so a wrong value fails at startup instead of on the first request
+        if (key === 'trust proxy') {
+            this.trustProxy = compileTrust(value as TrustProxySetting);
+        }
+        if (key === 'send' && value !== 'legacy' && value !== 'standard') {
+            throw new Error(`Invalid "send" setting ${JSON.stringify(value)}: "legacy" (default in 2.6) or "standard"`);
+        }
+        if (key === 'strict routing' && typeof value !== 'boolean') {
+            throw new Error(`Invalid "strict routing" setting ${JSON.stringify(value)}: true (default in 2.6) or false`);
+        }
+        if (key === 'di discovery' && value !== 'legacy' && value !== 'strict') {
+            throw new Error(`Invalid "di discovery" setting ${JSON.stringify(value)}: "legacy" (default in 2.6) or "strict"`);
+        }
+        if (key === 'client ip header') {
+            if (typeof value !== 'string' || !/^[A-Za-z0-9-]+$/.test(value)) {
+                throw new Error(`Invalid "client ip header" setting ${JSON.stringify(value)}: a header name, e.g. "x-forwarded-for" or "x-real-ip"`);
+            }
+            value = value.toLowerCase();
+        }
         this.settings.set(key, value);
 
         // Configure SSR if setting is 'ssr'
@@ -139,15 +190,54 @@ class LyraServer {
     }
 
     /**
+     * Checks applied whenever a token authenticates: requests (inside authentication, so access_control and
+     * isAuthenticated see the result), AccessControl.authenticateToken() and authenticateRefreshToken()
+     * - isUserActive(user, context): false when the account can't sign in (deleted, banned...)
+     * - isSessionActive(claims, user, context): false when the token's session has ended (claims from
+     *   AccessControl.getNewToken(user, { sessionId }))
+     * A refused token counts as signed out (401 on protected routes). A check that throws answers 503
+     * (ServiceUnavailableException, logged once per outage): clients keep their session and retry.
+     * isSessionActive runs on every authenticated request (usually one query). LyraJS caches nothing, so a
+     * revocation takes effect at once; an app may cache its own answer briefly (see the example).
+     * @param {AuthChecks} checks - isUserActive / isSessionActive (sync or async)
+     * @returns {this} - Server instance for chaining
+     * @example
+     * app.useAuthChecks({
+     *   isUserActive: (user) => !user.deleted_at,
+     *   isSessionActive: (claims, user) => sessionService.isActive(user.id, claims.sessionId)
+     * })
+     *
+     * // Optional: cache the answer for 30 s (a revocation then takes up to 30 s)
+     * const recent = new Map<string, number>()
+     * app.useAuthChecks({
+     *   isSessionActive: async (claims, user) => {
+     *     const key = `${user.id}:${claims.sessionId}`
+     *     if ((recent.get(key) ?? 0) > Date.now()) return true
+     *     const active = await sessionService.isActive(user.id, claims.sessionId)
+     *     if (active) recent.set(key, Date.now() + 30_000)
+     *     else recent.delete(key)
+     *     return active
+     *   }
+     * })
+     */
+    useAuthChecks(checks: AuthChecks): this {
+        AccessControl.setAuthChecks(checks);
+        return this;
+    }
+
+    /**
      * Enable the cache manager (Redis)
      * Initializes Redis connection and enables caching functionality
      * When disabled, all cache operations will silently return without error
+     * Connection settings come from config/redis.yaml (path or host / port, username, password, db, tls)
+     * @param {CacheManagerOptions} [options] - Overrides redis.yaml's cache_prefix, on_reconnect, replay_queue_size
      * @returns {this} - Server instance for chaining
      * @example
      * app.useCacheManager()
+     * app.useCacheManager({ onReconnect: "clear" })
      */
-    useCacheManager(): this {
-        CacheAccessor.enable();
+    useCacheManager(options: CacheManagerOptions = {}): this {
+        CacheAccessor.enable(options);
         return this;
     }
 
@@ -165,34 +255,101 @@ class LyraServer {
     }
 
     /**
-     * Register middleware or router
+     * Register a global middleware (optionally for a path) or mount a router
+     * Global middlewares run before routing, in order. Without placement options a middleware is appended; the
+     * built-in cors() is placed right before optionsHandler, so it answers preflights itself.
      * @param {string | Middleware | IRouter} pathOrHandler - Path, middleware, or router
-     * @param {Middleware | IRouter} [handler] - Optional middleware or router
+     * @param {Middleware | IRouter | UseOptions} [handlerOrOptions] - Middleware or router (after a path), or options
+     * @param {UseOptions} [options] - name, and one of before / after (a middleware's name) / first
      * @returns {this} - Server instance for chaining
+     * @throws {Error} - An unknown before / after name, a name already used, or several placements
+     * @example
+     * app.use(cors({ origin: ["https://app.example.com"], credentials: true })) // right before optionsHandler
+     * app.use(activeSession, { name: "activeSession", after: "accessMiddleware" })
+     * app.use("/admin", adminOnly, { before: "multipartMiddleware" })
      */
-    use(pathOrHandler: string | Middleware | IRouter, handler?: Middleware | IRouter): this {
+    use(pathOrHandler: string | Middleware | IRouter, handlerOrOptions?: Middleware | IRouter | UseOptions, options?: UseOptions): this {
+        const isOptions = (value: unknown): value is UseOptions =>
+            !!value && typeof value === 'object' && !this.isRouter(value);
+
         if (typeof pathOrHandler === 'string') {
-            // Path with handler: use('/path', handler) or use('/path', router)
+            const handler = isOptions(handlerOrOptions) ? undefined : handlerOrOptions;
+            const placement = isOptions(handlerOrOptions) ? handlerOrOptions : options;
             if (handler) {
                 if (this.isRouter(handler)) {
                     // Router with path - prepend basePath
                     this.mountRouter(this.basePath + pathOrHandler, handler);
                 } else {
                     // Path-specific middleware - prepend basePath
-                    this.middlewares.push({ path: this.basePath + pathOrHandler, middleware: handler as Middleware });
+                    this.placeMiddleware({ path: this.basePath + pathOrHandler, middleware: handler as Middleware }, placement);
                 }
             }
+        } else if (this.isRouter(pathOrHandler)) {
+            // Router without explicit path - use basePath
+            this.mountRouter(this.basePath, pathOrHandler);
         } else {
-            // No path, just middleware/router: use(middleware) or use(router)
-            if (this.isRouter(pathOrHandler)) {
-                // Router without explicit path - use basePath
-                this.mountRouter(this.basePath, pathOrHandler);
-            } else {
-                // Global middleware - no basePath (matches all)
-                this.middlewares.push({ path: '', middleware: pathOrHandler as Middleware });
-            }
+            // Global middleware - no basePath (matches all)
+            const placement = isOptions(handlerOrOptions) ? handlerOrOptions : options;
+            this.placeMiddleware({ path: '', middleware: pathOrHandler as Middleware }, placement);
         }
         return this;
+    }
+
+    /**
+     * Names of the global middlewares, in the order they run ("<anonymous>" for unnamed ones)
+     * @returns {string[]} - Names
+     */
+    getMiddlewareNames(): string[] {
+        return this.middlewares.map(mw => mw.name ?? '<anonymous>');
+    }
+
+    /**
+     * Removes a global middleware by name (a built-in, e.g. "optionsHandler", or one named with app.use)
+     * @param {string} name - Middleware name
+     * @returns {this} - Server instance for chaining
+     * @throws {Error} - When no middleware has that name
+     */
+    removeMiddleware(name: string): this {
+        const index = this.indexOfMiddleware(name, 'removeMiddleware()');
+        this.middlewares.splice(index, 1);
+        return this;
+    }
+
+    private indexOfMiddleware(name: string, caller: string): number {
+        const index = this.middlewares.findIndex(mw => mw.name === name);
+        if (index === -1) {
+            const known = this.middlewares.map(mw => mw.name).filter(Boolean).join(', ');
+            throw new Error(`${caller}: no middleware named "${name}" (known: ${known})`);
+        }
+        return index;
+    }
+
+    /**
+     * Inserts a global middleware: first, before / after a named one, right before optionsHandler for the built-in
+     * cors() without placement options, appended otherwise
+     */
+    private placeMiddleware(entry: MiddlewareRoute, options: UseOptions = {}): void {
+        const placements = [options.before !== undefined, options.after !== undefined, options.first === true].filter(Boolean).length;
+        if (placements > 1) throw new Error('app.use(): give only one of before, after, first');
+
+        const isCors = (entry.middleware as any)[CORS_MIDDLEWARE] === true;
+        let name = options.name;
+        if (name === undefined && isCors && !this.middlewares.some(mw => mw.name === 'cors')) name = 'cors';
+        if (name !== undefined) {
+            if (this.middlewares.some(mw => mw.name === name)) throw new Error(`app.use(): the name "${name}" is already used`);
+            entry.name = name;
+        }
+
+        let index = this.middlewares.length;
+        if (options.first) index = 0;
+        else if (options.before !== undefined) index = this.indexOfMiddleware(options.before, 'app.use()');
+        else if (options.after !== undefined) index = this.indexOfMiddleware(options.after, 'app.use()') + 1;
+        else if (isCors) {
+            // CORS must answer preflights before optionsHandler's fallback (and before access control)
+            const fallback = this.middlewares.findIndex(mw => mw.name === 'optionsHandler');
+            if (fallback !== -1) index = fallback;
+        }
+        this.middlewares.splice(index, 0, entry);
     }
 
     /**
@@ -232,33 +389,8 @@ class LyraServer {
             dotfiles = 'deny'
         } = options;
 
-        // MIME type mapping
-        const MIME_TYPES: Record<string, string> = {
-            '.html': 'text/html',
-            '.css': 'text/css',
-            '.js': 'application/javascript',
-            '.json': 'application/json',
-            '.png': 'image/png',
-            '.jpg': 'image/jpeg',
-            '.jpeg': 'image/jpeg',
-            '.gif': 'image/gif',
-            '.svg': 'image/svg+xml',
-            '.ico': 'image/x-icon',
-            '.webp': 'image/webp',
-            '.woff': 'font/woff',
-            '.woff2': 'font/woff2',
-            '.ttf': 'font/ttf',
-            '.eot': 'application/vnd.ms-fontobject',
-            '.otf': 'font/otf',
-            '.mp4': 'video/mp4',
-            '.webm': 'video/webm',
-            '.mp3': 'audio/mpeg',
-            '.wav': 'audio/wav',
-            '.pdf': 'application/pdf',
-            '.txt': 'text/plain',
-            '.xml': 'application/xml',
-            '.zip': 'application/zip'
-        };
+        // MIME type mapping (shared with res.sendFile)
+        const MIME_TYPES: Record<string, string> = SHARED_MIME_TYPES;
 
         // Normalize URL prefix
         const normalizedPrefix = urlPrefix.endsWith('/') ? urlPrefix.slice(0, -1) : urlPrefix;
@@ -531,7 +663,7 @@ class LyraServer {
             ];
 
             // Register the route based on HTTP method
-            this.addRoute(route.method, fullPath, handlers, route.parserType);
+            this.addRoute(route.method, fullPath, handlers, route.parserType, route.upload);
         });
 
         return this;
@@ -559,7 +691,7 @@ class LyraServer {
                     const fileUrl = `file:///${filePath.replace(/\\/g, '/')}`;
                     const module = await import(fileUrl);
 
-                    // Find all exported classes in the module
+                // Find all exported classes in the module
                     for (const key of Object.keys(module)) {
                         const exportedItem = module[key];
 
@@ -676,15 +808,19 @@ class LyraServer {
         const servicesPath = options?.services || 'src/services';
         const repositoriesPath = options?.repositories || 'src/repository';
 
-        // Auto-discover and register services
-        await this.autoDiscoverInjectables(servicesPath, 'service');
+        // Shared with fixtures:load (same rule, same built-ins, same import warnings)
+        const discovery = { mode: this.getSetting('di discovery') as DiDiscovery, onImplicit: (i: ImplicitInjectable) => this.warnImplicit(i) };
+        await discoverInjectables(this.diContainer, servicesPath, 'service', discovery);
+        await discoverInjectables(this.diContainer, repositoriesPath, 'repository', discovery);
 
-        // Auto-discover and register repositories
-        await this.autoDiscoverInjectables(repositoriesPath, 'repository');
+        // Built-ins, before injecting: services and repositories get them too (F19). A name the app registered
+        // itself (app.register(myLogger, "logger")) is kept.
+        registerBuiltIns(this.diContainer);
 
         // Inject dependencies into all registered services and repositories
         this.diContainer.injectAll();
 
+        this.servicesRegistered = true;
         return this;
     }
 
@@ -693,80 +829,97 @@ class LyraServer {
      * Convention-based: All classes in src/services are services, all in src/repositories are repositories
      * Decorators are optional but can be used for explicit typing
      */
-    private async autoDiscoverInjectables(dirPath: string, expectedType: 'service' | 'repository'): Promise<void> {
-        const absolutePath = path.resolve(process.cwd(), dirPath);
-
-        // Check if directory exists
-        if (!fs.existsSync(absolutePath)) {
-            return;
-        }
-
-        // Read all files in the directory recursively
-        const files = this.getAllFiles(absolutePath, ['.ts', '.js']);
-
-        for (const file of files) {
-            try {
-                // Import the file using dynamic import for ES modules
-                const fileUrl = `file:///${file.replace(/\\/g, '/')}`;
-                const module = await import(fileUrl);
-
-                // Find all exported classes in the module
-                for (const key of Object.keys(module)) {
-                    const exportedItem = module[key];
-
-                    // Check if it's a class/function (potential injectable)
-                    if (typeof exportedItem === 'function') {
-                        // Check if it has explicit injectable type metadata (from decorators)
-                        const injectableType = Reflect.getMetadata('injectableType', exportedItem);
-
-                        // Register if:
-                        // 1. It has explicit decorator matching the expected type, OR
-                        // 2. No decorator but it's a class (convention-based)
-                        if (injectableType === expectedType || !injectableType) {
-                            // For convention-based registration, set the metadata
-                            if (!injectableType) {
-                                Reflect.defineMetadata('injectable', true, exportedItem);
-                                Reflect.defineMetadata('injectableType', expectedType, exportedItem);
-                            }
-                            this.diContainer.register(exportedItem);
-                        }
-                    }
-                }
-            } catch (error) {
-                // Silently skip files that can't be imported
+    /**
+     * Warns about routes that differ only by a trailing slash: with "strict routing" false (the default in 3.0) they
+     * would match the same requests
+     */
+    private warnTrailingSlashCollisions(): void {
+        for (const [method, routes] of Object.entries(this.routes)) {
+            const byPath = new Map<string, string[]>();
+            for (const routePath of Object.keys(routes)) {
+                const key = routePath.length > 1 && routePath.endsWith('/') ? routePath.slice(0, -1) : routePath;
+                byPath.set(key, [...(byPath.get(key) ?? []), routePath]);
+            }
+            for (const paths of byPath.values()) {
+                if (paths.length < 2) continue;
+                const [a, b] = [...paths].sort((x, y) => x.length - y.length);
+                loggerSingleton.warn(
+                    `Routes ${method} ${a} and ${b} differ only by a trailing slash: with app.setSetting("strict routing", false) ` +
+                    `(the default in 3.0) they would match the same requests`
+                );
             }
         }
     }
 
     /**
-     * Recursively get all files with specific extensions from a directory
+     * Stops the app: the HTTP server stops accepting connections, in-flight requests get `timeout` ms to finish, then
+     * the remaining connections (slow downloads, open WebSockets) are destroyed; the scheduler is stopped, the cache's
+     * Redis connection and the database pool are closed. Idempotent; always resolves.
+     * @param {{ timeout?: number }} [options] - timeout for in-flight requests (default 10000 ms)
      */
-    private getAllFiles(dirPath: string, extensions: string[]): string[] {
-        const files: string[] = [];
-
-        if (!fs.existsSync(dirPath)) {
-            return files;
-        }
-
-        const items = fs.readdirSync(dirPath);
-
-        for (const item of items) {
-            const fullPath = path.join(dirPath, item);
-            const stat = fs.statSync(fullPath);
-
-            if (stat.isDirectory()) {
-                // Recursively get files from subdirectories
-                files.push(...this.getAllFiles(fullPath, extensions));
-            } else if (stat.isFile()) {
-                // Check if file has one of the allowed extensions
-                const hasValidExtension = extensions.some(ext => item.endsWith(ext));
-                if (hasValidExtension) {
-                    files.push(fullPath);
-                }
+    close(options: { timeout?: number } = {}): Promise<void> {
+        this.closing ??= (async () => {
+            const timeout = options.timeout ?? 10000;
+            const server = this.httpServer;
+            if (server) {
+                const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+                (server as any).closeIdleConnections?.();
+                const timer = setTimeout(() => {
+                    for (const socket of this.connections) socket.destroy();
+                }, timeout);
+                timer.unref();
+                await closed;
+                clearTimeout(timer);
             }
-        }
+            if (this.scheduler) this.scheduler.stop();
+            await shutdown();
+        })();
+        return this.closing;
+    }
 
-        return files;
+    private installSignalHandlers(config: true | { timeout?: number; signals?: NodeJS.Signals[] }): void {
+        const { timeout = 10000, signals = ['SIGTERM', 'SIGINT'] as NodeJS.Signals[] } = config === true ? {} : config;
+        const onSignal = (signal: NodeJS.Signals) => {
+            for (const s of signals) process.removeListener(s, onSignal);
+            loggerSingleton.info(`${signal}: closing (in-flight requests get ${timeout} ms)`);
+            // Exits even if something keeps the event loop busy
+            setTimeout(() => process.exit(0), timeout + 5000).unref();
+            this.close({ timeout }).then(() => process.exit(0), () => process.exit(1));
+        };
+        for (const s of signals) process.on(s, onSignal);
+    }
+
+    /**
+     * A registered service, repository or instance (mailer, logger, third-party libraries), from outside a request
+     * Services are registered by listen() (or `await app.autoRegister()`): call it after.
+     * @param {string | Function} nameOrClass - Property name ("userService") or class (UserService)
+     * @returns {T} - The registered instance
+     * @throws {Error} - Before registration, or for a name that isn't registered
+     * @example
+     * const server = await app.listen(port)
+     * app.resolve<RealtimeService>("realtimeService").attach(server)
+     */
+    resolve<T = any>(nameOrClass: string | (new (...args: any[]) => T)): T {
+        if (!this.servicesRegistered) {
+            throw new Error('app.resolve(): services are registered by listen() (or await app.autoRegister()): call it after');
+        }
+        const name = typeof nameOrClass === 'string' ? nameOrClass : DIContainer.propertyNameOf(nameOrClass);
+        if (!this.diContainer.has(name)) {
+            throw new Error(`app.resolve(): "${name}" is not registered`);
+        }
+        return this.diContainer.get(name) as T;
+    }
+
+    /** Legacy discovery: one deprecation warning per class, per process */
+    private warnImplicit({ ClassType, file, type }: ImplicitInjectable): void {
+        if (LyraServer.warnedDiscovery.has(ClassType)) return;
+        LyraServer.warnedDiscovery.add(ClassType);
+        loggerSingleton.warn(
+            `${ClassType.name} (${file}) is injected as "${DIContainer.propertyNameOf(ClassType)}" ` +
+            `only because the file exports it (deprecated). app.setSetting("di discovery", "strict") injects ` +
+            `only classes named after their file, extending ${type === 'service' ? 'Service' : 'Repository'} ` +
+            `or marked @Injectable(); 3.0 will make it the default.`
+        );
     }
 
     // ============================================
@@ -778,8 +931,9 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    get(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('GET', path, handlers);
+    get(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('GET', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
@@ -789,8 +943,9 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    post(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('POST', path, handlers);
+    post(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('POST', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
@@ -800,8 +955,9 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    put(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('PUT', path, handlers);
+    put(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('PUT', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
@@ -811,8 +967,9 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    delete(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('DELETE', path, handlers);
+    delete(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('DELETE', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
@@ -822,8 +979,9 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    patch(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('PATCH', path, handlers);
+    patch(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('PATCH', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
@@ -833,12 +991,13 @@ class LyraServer {
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    options(path: string, ...handlers: RouteHandler[]): this {
-        this.addRoute('OPTIONS', path, handlers);
+    options(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this {
+        const { routeHandlers, options } = splitRouteArgs(handlers);
+        this.addRoute('OPTIONS', path, routeHandlers, options.parserType, options.upload);
         return this;
     }
 
-    addRoute(method: HttpMethod, path: string, handlers: RouteHandler[], parserType?: 'json' | 'xml' | 'urlencoded' | 'raw'): void {
+    addRoute(method: HttpMethod, path: string, handlers: RouteHandler[], parserType?: 'json' | 'xml' | 'urlencoded' | 'raw', upload?: RouteUploadOptions): void {
         const pattern = this.pathToRegex(path);
         const paramNames = this.extractParamNames(path);
 
@@ -846,7 +1005,8 @@ class LyraServer {
             pattern,
             paramNames,
             handlers,
-            parserType
+            parserType,
+            upload
         };
     }
 
@@ -870,9 +1030,13 @@ class LyraServer {
     // Match incoming request to route
     matchRoute(method: HttpMethod, pathname: string): MatchedRoute | null {
         const methodRoutes = this.routes[method];
+        // "strict routing" false: /note and /note/ are the same path (F11)
+        const alternative = this.getSetting('strict routing') === false && pathname !== '/'
+            ? (pathname.endsWith('/') ? pathname.slice(0, -1) : pathname + '/')
+            : null;
 
         for (const [path, route] of Object.entries(methodRoutes)) {
-            const match = pathname.match(route.pattern);
+            const match = pathname.match(route.pattern) ?? (alternative !== null ? alternative.match(route.pattern) : null);
 
             if (match) {
                 const params: RouteParams = {};
@@ -880,7 +1044,7 @@ class LyraServer {
                     params[name] = match[index + 1];
                 });
 
-                return { handlers: route.handlers, params, parserType: route.parserType };
+                return { handlers: route.handlers, params, parserType: route.parserType, upload: route.upload };
             }
         }
 
@@ -906,73 +1070,74 @@ class LyraServer {
     }
 
     // Parse request body
+    /**
+     * Reads and parses a request body (JSON, XML, urlencoded, raw text), decoded once as UTF-8, and sets req.rawBody
+     * (the bytes received). Multipart bodies are left to multipartMiddleware.
+     * @throws {PayloadTooLargeException} - Over "request max size" (from Content-Length, or while reading): 413
+     * @throws {ValidationException} - Malformed JSON / XML, or an XML DTD: 400
+     */
     async parseBody(req: Request, parserType?: 'json' | 'xml' | 'urlencoded' | 'raw'): Promise<any> {
-        return new Promise((resolve, reject) => {
-            let body = '';
+        const maxSize = this.parseSizeToBytes(this.getSetting('request max size') || '10mb');
+        const tooLarge = () => new PayloadTooLargeException(`Request body too large. Maximum size is ${this.getSetting('request max size') || '10mb'}`);
+
+        const declared = Number(req.headers['content-length']);
+        if (Number.isFinite(declared) && declared > maxSize) throw tooLarge();
+
+        const buffer = await new Promise<Buffer>((resolve, reject) => {
+            const chunks: Buffer[] = [];
             let receivedBytes = 0;
-            const maxSize = this.parseSizeToBytes(this.getSetting('request max size') || '10mb');
-
-            req.on('data', chunk => {
+            req.on('data', (chunk: Buffer) => {
                 receivedBytes += chunk.length;
-
-                // Check if size limit exceeded
                 if (receivedBytes > maxSize) {
-                    req.removeAllListeners();
-                    reject(new Error(`Request body too large. Maximum size is ${this.getSetting('request max size')}`));
+                    req.removeAllListeners('data');
+                    req.resume();
+                    reject(tooLarge());
                     return;
                 }
-
-                body += chunk.toString();
+                chunks.push(chunk);
             });
-
-            req.on('end', () => {
-                try {
-                    const contentType = req.headers['content-type'] || '';
-                    const globalParserType = this.getSetting('parserType') || 'json';
-                    const effectiveParserType = parserType || globalParserType;
-
-                    // Determine parser type from content-type header if not explicitly set
-                    let detectedType = effectiveParserType;
-                    if (!parserType && !this.getSetting('parserType')) {
-                        if (contentType.includes('application/json')) {
-                            detectedType = 'json';
-                        } else if (contentType.includes('application/xml') || contentType.includes('text/xml')) {
-                            detectedType = 'xml';
-                        } else if (contentType.includes('application/x-www-form-urlencoded')) {
-                            detectedType = 'urlencoded';
-                        }
-                    }
-
-                    // Parse based on parser type
-                    switch (detectedType) {
-                        case 'json':
-                            resolve(body ? JSON.parse(body) : {});
-                            break;
-                        case 'xml':
-                            resolve(body ? parseXML(body) : {});
-                            break;
-                        case 'urlencoded':
-                            const parsed: any = {};
-                            if (body) {
-                                body.split('&').forEach(pair => {
-                                    const [key, value] = pair.split('=');
-                                    parsed[decodeURIComponent(key)] = decodeURIComponent(value);
-                                });
-                            }
-                            resolve(parsed);
-                            break;
-                        case 'raw':
-                        default:
-                            resolve(body);
-                            break;
-                    }
-                } catch (error) {
-                    reject(error);
-                }
-            });
-
+            req.on('end', () => resolve(Buffer.concat(chunks)));
             req.on('error', reject);
         });
+
+        // Decoded once: a multi-byte character split between two chunks stays intact (F17)
+        req.rawBody = buffer;
+        const body = buffer.toString('utf8');
+
+        const contentType = req.headers['content-type'] || '';
+        const globalParserType = this.getSetting('parserType') || 'json';
+        let detectedType = parserType || globalParserType;
+        if (!parserType && !this.getSetting('parserType')) {
+            if (contentType.includes('application/json')) detectedType = 'json';
+            else if (contentType.includes('application/xml') || contentType.includes('text/xml')) detectedType = 'xml';
+            else if (contentType.includes('application/x-www-form-urlencoded')) detectedType = 'urlencoded';
+            else if (contentType.startsWith('text/')) detectedType = 'raw';
+        }
+
+        switch (detectedType) {
+            case 'json':
+                try {
+                    return body ? JSON.parse(body) : {};
+                } catch {
+                    throw new ValidationException('Malformed JSON body');
+                }
+            case 'xml':
+                try {
+                    return body ? parseXML(body) : {};
+                } catch (error) {
+                    throw new ValidationException(error instanceof XmlDtdError ? error.message : 'Malformed XML body');
+                }
+            case 'urlencoded': {
+                const parsed: Record<string, string> = {};
+                new URLSearchParams(body).forEach((value, key) => {
+                    parsed[key] = value;
+                });
+                return parsed;
+            }
+            case 'raw':
+            default:
+                return body;
+        }
     }
 
     // Parse MultipartFormData
@@ -1015,7 +1180,7 @@ class LyraServer {
     }
 
     // Enhanced response object
-    createResponse(res: Response): Response {
+    createResponse(res: Response, req?: Request): Response {
         // Add explicit tracking flag for response state
         (res as any)._responseSent = false;
 
@@ -1072,6 +1237,34 @@ class LyraServer {
                 return;
             }
             (res as any)._responseSent = true;
+            const isBytes = Buffer.isBuffer(data) || data instanceof Uint8Array;
+
+            if (this.getSetting('send') === 'standard') {
+                // Bytes as bytes, a Content-Type already set kept (F15 / F20)
+                if (data === null || data === undefined) {
+                    res.end();
+                } else if (isBytes) {
+                    if (!res.getHeader('Content-Type')) res.setHeader('Content-Type', 'application/octet-stream');
+                    res.end(data);
+                } else if (typeof data === 'object') {
+                    res.json(data);
+                } else {
+                    if (!res.getHeader('Content-Type')) res.setHeader('Content-Type', 'text/html');
+                    res.end(String(data));
+                }
+                return;
+            }
+
+            const replacedType = typeof data !== 'object' && res.getHeader('Content-Type') !== undefined &&
+                !String(res.getHeader('Content-Type')).startsWith('text/html');
+            if ((isBytes || replacedType) && !LyraServer.warnedLegacySend) {
+                LyraServer.warnedLegacySend = true;
+                loggerSingleton.warn(
+                    'res.send() sent ' + (isBytes ? 'a Buffer as JSON' : 'a string as text/html over the Content-Type set') +
+                    ' (legacy). app.setSetting("send", "standard") sends bytes as bytes and keeps the Content-Type set; ' +
+                    '3.0 will make it the default.'
+                );
+            }
             if (typeof data === 'object') {
                 res.json(data);
             } else {
@@ -1079,6 +1272,14 @@ class LyraServer {
                 res.end(String(data));
             }
         };
+
+        // A stream piped into the response has started it (F9): pipe() emits "pipe" on the destination
+        res.on('pipe', () => {
+            (res as any)._responseSent = true;
+        });
+
+        res.stream = (readable, options) => streamResponse(res, readable, options);
+        res.sendFile = (filePath, options) => sendFileResponse(req ?? ({ headers: {}, method: 'GET' } as Request), res, filePath, options);
 
         // Set status code
         res.status = (code) => {
@@ -1389,134 +1590,128 @@ class LyraServer {
         return repository || null;
     }
 
-    // Execute middleware chain with path matching
-    async executeMiddlewares(req: Request, res: Response, pathname: string): Promise<void> {
-        // Filter middlewares that match the current path
+    /**
+     * Tells whether a response was sent (or started) on this request
+     * @private
+     */
+    private isResponseSent(res: Response): boolean {
+        return Boolean((res as any)._responseSent || res.writableEnded || res.headersSent);
+    }
+
+    /**
+     * Runs one step of a chain (global middleware, route middleware or route handler)
+     * Resolves "next" when the step called next() and no response was sent, "sent" when the response was sent:
+     * the chain must stop there, whatever next() did. next(error) rejects, unless the response was already sent:
+     * then nothing can answer the error, so it is logged at debug level and the chain stops.
+     * @returns {Promise<'next' | 'sent'>}
+     * @private
+     */
+    private runStep(step: Middleware | RouteHandler, req: Request, res: Response): Promise<'next' | 'sent'> {
+        return new Promise<'next' | 'sent'>((resolve, reject) => {
+            let settled = false;
+
+            const settle = (error?: unknown) => {
+                if (settled) return;
+                settled = true;
+
+                if (this.isResponseSent(res)) {
+                    if (error) {
+                        const message = error instanceof Error ? error.message : String(error);
+                        loggerSingleton.debug(`next(error) after the response was sent, ignored: ${message}`);
+                    }
+                    resolve('sent');
+                } else if (error) {
+                    reject(error);
+                } else {
+                    resolve('next');
+                }
+            };
+
+            const next: NextFunction = (err) => settle(err);
+
+            // Called when the step returned (sync) or its promise resolved without next()
+            const onReturn = () => {
+                if (settled) return;
+                if (this.isResponseSent(res)) {
+                    settle();
+                } else {
+                    settled = true;
+                    reject(new Error('Middleware or handler completed without calling next() or sending a response'));
+                }
+            };
+
+            try {
+                const result = (step as any)(req, res, next);
+
+                if (result instanceof Promise) {
+                    result.then(onReturn, (error) => {
+                        if (settled) {
+                            // Rejected after next() was called: the chain already moved on, it can't answer this error
+                            const message = error instanceof Error ? error.message : String(error);
+                            loggerSingleton.error(`Middleware or handler failed after calling next(): ${message}`);
+                            return;
+                        }
+                        settle(error ?? new Error('Middleware or handler rejected'));
+                    });
+                } else {
+                    // Synchronous step: give it a tick to call next() or answer
+                    setImmediate(onReturn);
+                }
+            } catch (error) {
+                if (!settled) settle(error ?? new Error('Middleware or handler threw'));
+            }
+        });
+    }
+
+    /**
+     * Executes the global middlewares matching the path, in order
+     * Stops as soon as one of them sends the response (F7)
+     * @returns {Promise<boolean>} - True when a middleware sent the response (routing must be skipped)
+     */
+    async executeMiddlewares(req: Request, res: Response, pathname: string): Promise<boolean> {
         const matchingMiddlewares = this.middlewares.filter(mw =>
             this.matchMiddlewarePath(mw.path, pathname)
         );
 
-        // Execute each matching middleware in sequence
         for (const mw of matchingMiddlewares) {
-            await new Promise<void>((resolve, reject) => {
-                try {
-                    let nextCalled = false;
+            if (this.isResponseSent(res)) return true;
+            const outcome = await this.runStep(mw.middleware, req, res);
+            if (outcome === 'sent') return true;
+        }
 
-                    const next: NextFunction = (err) => {
-                        if (nextCalled) return;
-                        nextCalled = true;
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve();
-                        }
-                    };
+        return this.isResponseSent(res);
+    }
 
-                    const result = mw.middleware(req, res, next);
-
-                    // Helper to check if response was sent
-                    const isResponseSent = () => {
-                        return (res as any)._responseSent || res.writableEnded || res.headersSent;
-                    };
-
-                    // If middleware returns a promise, wait for it
-                    if (result instanceof Promise) {
-                        result
-                            .then(() => {
-                                // If next was already called, nothing to do (already resolved)
-                                if (nextCalled) return;
-
-                                // If response was sent, resolve
-                                if (isResponseSent()) {
-                                    resolve();
-                                } else {
-                                    // Middleware didn't call next() or send response
-                                    reject(new Error('Middleware completed without calling next() or sending a response'));
-                                }
-                            })
-                            .catch(reject);
-                    } else {
-                        // For synchronous middlewares, check if response was sent
-                        setImmediate(() => {
-                            // If next was already called, nothing to do (already resolved)
-                            if (nextCalled) return;
-
-                            // If response was sent, resolve
-                            if (isResponseSent()) {
-                                resolve();
-                            } else {
-                                // Middleware didn't call next() or send response
-                                reject(new Error('Middleware completed without calling next() or sending a response'));
-                            }
-                        });
-                    }
-                } catch (error) {
-                    reject(error);
-                }
-            });
+    /**
+     * Executes route handlers (class middlewares, route middlewares, then the controller method), in order
+     * Stops as soon as one of them sends the response: a middleware that answered keeps the route from running (F1)
+     */
+    private async executeHandlers(handlers: RouteHandler[], req: Request, res: Response): Promise<void> {
+        for (const handler of handlers) {
+            if (this.isResponseSent(res)) return;
+            const outcome = await this.runStep(handler, req, res);
+            if (outcome === 'sent') return;
         }
     }
 
-    // Execute route handlers with proper next() handling
-    private async executeHandlers(handlers: RouteHandler[], req: Request, res: Response): Promise<void> {
-        for (const handler of handlers) {
-            await new Promise<void>((resolve, reject) => {
-                try {
-                    let nextCalled = false;
-                    let resolved = false;
-
-                    const next: NextFunction = (err) => {
-                        if (nextCalled) return;
-                        nextCalled = true;
-                        if (err) reject(err);
-                        else resolve();
-                    };
-
-                    const result = handler(req, res, next);
-
-                    // Helper to check if response was sent
-                    const isResponseSent = () => {
-                        return (res as any)._responseSent || res.writableEnded || res.headersSent;
-                    };
-
-                    // If handler returns a promise, wait for it
-                    if (result instanceof Promise) {
-                        result
-                            .then(() => {
-                                // If next was called, we already resolved, do nothing
-                                if (nextCalled || resolved) return;
-
-                                // Check if response was sent (using our explicit flag)
-                                if (isResponseSent()) {
-                                    resolved = true;
-                                    resolve();
-                                } else {
-                                    // Handler didn't call next() or send response - this is an error
-                                    reject(new Error('Handler completed without calling next() or sending a response'));
-                                }
-                            })
-                            .catch(reject);
-                    } else {
-                        // For synchronous handlers, check if response was sent
-                        setImmediate(() => {
-                            // If next was called, we already resolved, do nothing
-                            if (nextCalled || resolved) return;
-
-                            // Check if response was sent
-                            if (isResponseSent()) {
-                                resolved = true;
-                                resolve();
-                            } else {
-                                // Handler didn't call next() or send response - this is an error
-                                reject(new Error('Handler completed without calling next() or sending a response'));
-                            }
-                        });
-                    }
-                } catch (error) {
-                    reject(error);
-                }
-            });
+    /**
+     * Client address of a request (`trust proxy`, `client ip header`)
+     * Warns once per process when a request carries the proxy header while no proxy is trusted: behind a proxy, every
+     * client would then share the proxy's address (one rate limit for all).
+     * @private
+     */
+    private resolveIp(req: Request): string {
+        const header: string = this.getSetting('client ip header') || 'x-forwarded-for';
+        if (this.getSetting('trust proxy') === false && req.headers[header] !== undefined && !LyraServer.warnedUntrustedProxyHeader) {
+            LyraServer.warnedUntrustedProxyHeader = true;
+            const name = header === 'x-forwarded-for' ? 'X-Forwarded-For' : header;
+            loggerSingleton.warn(
+                `A request carries ${name} but "trust proxy" is off: client IPs are the socket's (behind a proxy, every client ` +
+                `shares the proxy's address and rate limit). Behind a proxy, set app.setSetting("trust proxy", 1) (one hop) ` +
+                `or the proxies' addresses; otherwise ignore this warning.`
+            );
         }
+        return resolveClientIp(req, this.trustProxy, header);
     }
 
     // Main request handler
@@ -1543,17 +1738,26 @@ class LyraServer {
 
             // Enhance request and response early
             req = this.createRequest(req, {}, query);
-            res = this.createResponse(res);
+            res = this.createResponse(res, req);
 
             // Parse cookies
             req.cookies = this.parseCookies(req);
 
+            // Client address, from the socket or the trusted proxies' header (trust proxy)
+            req.ip = this.resolveIp(req);
+
             // parse multipart data
 
 
+            // The route's upload options, for multipartMiddleware (it runs before routing, after authentication)
+            (req as any)._lyraRoute = this.matchRoute(req.method as HttpMethod, pathname);
+
             // Execute middlewares early (including logger) so they run for all requests including 404s
             // OPTIONS requests are handled by optionsHandler middleware
-            await this.executeMiddlewares(req, res, pathname);
+            // A global middleware that answered (e.g. a CORS preflight, a maintenance page) ends the request
+            if (await this.executeMiddlewares(req, res, pathname)) {
+                return;
+            }
 
             // Match route early to get parser type
             const route = this.matchRoute(req.method as HttpMethod, pathname);
@@ -1589,9 +1793,12 @@ class LyraServer {
             // Update request with route params
             req.params = route.params;
 
-            // Parse body for POST/PUT/PATCH with route-specific or global parser type
+            // Parse body for POST/PUT/PATCH, and DELETE when it has one (F10); multipart bodies are already read by
+            // multipartMiddleware
             req.body = {};
-            if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
+            const isMultipart = String(req.headers['content-type'] || '').includes('multipart/form-data');
+            const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'] !== undefined;
+            if (!isMultipart && (['POST', 'PUT', 'PATCH'].includes(req.method) || (req.method === 'DELETE' && hasBody))) {
                 req.body = await this.parseBody(req, route.parserType);
             }
 
@@ -1607,27 +1814,19 @@ class LyraServer {
     /**
      * Start HTTP server on specified port
      * @param {number|string} port - Port number to listen on
-     * @param {() => void} [callback] - Optional callback when server starts
+     * @param {(() => void) | ListenOptions} [callbackOrOptions] - Callback when the server starts, or options:
+     *   callback, gracefulShutdown (true or { timeout, signals }: app.close() on SIGTERM / SIGINT, then exit)
      * @returns {Promise<http.Server>} - HTTP server instance
+     * @example
+     * await app.listen(port, { gracefulShutdown: true, callback: () => console.log("ready") })
      */
-    async listen(port: number|string, callback?: () => void): Promise<http.Server> {
+    async listen(port: number|string, callbackOrOptions?: (() => void) | ListenOptions): Promise<http.Server> {
+        const options: ListenOptions = typeof callbackOrOptions === 'function' ? { callback: callbackOrOptions } : (callbackOrOptions ?? {});
+        const callback = options.callback;
         // Step 1: Auto-register services and repositories
+        // (built-ins included: autoRegister registers them before injecting, F19)
         if (!this.servicesRegistered) {
             await this.autoRegister();
-
-            // Auto-register logger singleton for DI
-            this.diContainer.registerInstance('logger', loggerSingleton, 'service');
-
-            // Auto-register mailer singleton for DI
-            this.diContainer.registerInstance('mailer', mailer, 'service');
-
-            // Auto-register multpartParser singleton for DI
-            this.diContainer.registerInstance('multipartParser', new MultipartParser(), 'service');
-
-            // Auto-register fileManager singleton for DI
-            this.diContainer.registerInstance('fileManager', new FileManager(), 'service');
-
-            this.servicesRegistered = true;
         }
 
         // Step 2: Load controllers (AFTER services are registered)
@@ -1635,6 +1834,7 @@ class LyraServer {
             await this.loadControllersAsync();
             this.controllersLoaded = true;
         }
+        this.warnTrailingSlashCollisions();
 
         // Step 3: Discover and start scheduler jobs (if enabled)
         if (this.schedulerEnabled && this.scheduler) {
@@ -1652,6 +1852,13 @@ class LyraServer {
         const server = http.createServer((req, res) => {
             this.handleRequest(req as Request, res as Response);
         });
+        this.httpServer = server;
+        // Open connections (keep-alive, slow downloads, upgraded WebSockets): app.close() destroys what is left
+        server.on('connection', (socket) => {
+            this.connections.add(socket);
+            socket.once('close', () => this.connections.delete(socket));
+        });
+        if (options.gracefulShutdown) this.installSignalHandlers(options.gracefulShutdown);
 
         return new Promise((resolve) => {
             server.listen(port, () => {
@@ -1670,6 +1877,45 @@ class LyraServer {
             });
         });
     }
+}
+
+/** Options of app.listen() */
+export interface ListenOptions {
+    /** Called when the server listens */
+    callback?: () => void;
+    /**
+     * app.close() on SIGTERM / SIGINT (container restarts, Ctrl+C), then the process exits. true: defaults
+     * (timeout 10 s, SIGTERM and SIGINT)
+     */
+    gracefulShutdown?: boolean | { timeout?: number; signals?: NodeJS.Signals[] };
+}
+
+/** Splits app.get / post... arguments: an options object (upload, parserType) and the handlers */
+function splitRouteArgs(args: (RouteHandler | AppRouteOptions)[]): { routeHandlers: RouteHandler[]; options: AppRouteOptions } {
+    const options: AppRouteOptions = {};
+    const routeHandlers: RouteHandler[] = [];
+    for (const arg of args) {
+        if (typeof arg === 'function') routeHandlers.push(arg as RouteHandler);
+        else if (arg && typeof arg === 'object') Object.assign(options, arg);
+    }
+    return { routeHandlers, options };
+}
+
+let shutdownDone: Promise<void> | null = null;
+
+/**
+ * Closes what the core opened (the database pool, the cache's Redis connection), so a script exits by itself
+ * Idempotent. For an app, app.close() also stops the server and the scheduler.
+ * @example
+ * await doTheWork()
+ * await shutdown()
+ */
+export function shutdown(): Promise<void> {
+    shutdownDone ??= (async () => {
+        await cacheAccessor.disconnect().catch(() => {});
+        await db.end().catch(() => {});
+    })();
+    return shutdownDone;
 }
 
 export function createServer(): LyraServer {

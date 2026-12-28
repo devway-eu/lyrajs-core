@@ -98,7 +98,10 @@ export function serializeToXML(obj: any, rootName: string = 'root'): string {
  * @param {string} xml - XML string to parse
  * @returns {any} - Parsed object
  */
-export function parseXML(xml: string): any {
+/** An opening tag: name (no "/"), attributes, and "/" when self-closing */
+const OPENING_TAG = /^<([^\s>\/]+)(\s[^>]*?)?\s*(\/)?>/;
+
+function parseXMLTree(xml: string): any {
     // Remove XML declaration and comments
     xml = xml.replace(/<\?xml.*?\?>/g, '').replace(/<!--.*?-->/gs, '').trim();
 
@@ -110,22 +113,25 @@ export function parseXML(xml: string): any {
     function parseNode(xmlString: string): any {
         xmlString = xmlString.trim();
 
-        // Match opening tag with attributes
-        const tagMatch = xmlString.match(/^<([^\s>]+)(\s[^>]*)?>/)
+        // Match opening tag with attributes (a self-closing tag's "/" is not part of its name)
+        const tagMatch = xmlString.match(OPENING_TAG)
         if (!tagMatch) return xmlString;
 
         const tagName = tagMatch[1];
         const attributesString = tagMatch[2] || '';
 
         // Check if it's a self-closing tag
-        if (xmlString.match(/^<[^>]+\/>/)) {
+        if (tagMatch[3] === '/') {
             const attributes = parseAttributes(attributesString);
             return { [tagName]: { ...attributes } };
         }
 
         // Find matching closing tag
-        const closingTag = `</${tagName}>`;
-        const closingIndex = findClosingTag(xmlString, tagName);
+        // Searched after the opening tag: counted from the start, the element's own tag made every element "unclosed"
+        // (returned as text: XML bodies were never parsed)
+        const afterOpening = tagMatch[0].length;
+        const relativeClosing = findClosingTag(xmlString.substring(afterOpening), tagName);
+        const closingIndex = relativeClosing === -1 ? -1 : afterOpening + relativeClosing;
 
         if (closingIndex === -1) {
             // No closing tag found, treat as text
@@ -231,28 +237,27 @@ export function parseXML(xml: string): any {
      */
     function parseChildren(content: string): any {
         const children: any = {};
-        let position = 0;
+        let rest = content.trim();
 
-        while (position < content.length) {
-            const remaining = content.substring(position).trim();
-            if (!remaining || !remaining.startsWith('<')) break;
+        while (rest.startsWith('<')) {
+            const opening = rest.match(OPENING_TAG);
+            if (!opening) break;
+            const tagName = opening[1];
 
-            // Find the next tag
-            const tagMatch = remaining.match(/^<([^\s>\/]+)/);
-            if (!tagMatch) break;
-
-            const tagName = tagMatch[1];
-            const closingIndex = findClosingTag(remaining, tagName);
-
-            if (closingIndex === -1) break;
-
-            const endOfTag = remaining.indexOf(`</${tagName}>`) + `</${tagName}>`.length;
-            const element = remaining.substring(0, endOfTag);
+            // The whole child element: its self-closing tag, or up to its matching closing tag (nesting counted)
+            let element: string;
+            if (opening[3] === '/') {
+                element = opening[0];
+            } else {
+                const relativeClosing = findClosingTag(rest.substring(opening[0].length), tagName);
+                if (relativeClosing === -1) break;
+                element = rest.substring(0, opening[0].length + relativeClosing + `</${tagName}>`.length);
+            }
             const parsed = parseNode(element);
 
             // Merge into children
             const key = Object.keys(parsed)[0];
-            if (children[key]) {
+            if (key in children) {
                 // Multiple elements with same tag name - convert to array
                 if (!Array.isArray(children[key])) {
                     children[key] = [children[key]];
@@ -262,7 +267,7 @@ export function parseXML(xml: string): any {
                 children[key] = parsed[key];
             }
 
-            position += content.indexOf(element, position) + element.length;
+            rest = rest.substring(element.length).trim();
         }
 
         return children;
@@ -270,4 +275,45 @@ export function parseXML(xml: string): any {
 
     // Start parsing from root
     return parseNode(xml);
+}
+
+
+/** XML with a DTD or entity declarations: refused (no entity expansion, no external DTD: billion laughs, XXE) */
+export class XmlDtdError extends Error {
+    constructor() {
+        super('XML DTDs and entity declarations are not accepted');
+        this.name = 'XmlDtdError';
+    }
+}
+
+const PREDEFINED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+/** Decodes the predefined and numeric character references; any other entity reference stays as written */
+const decodeEntities = (text: string): string =>
+    text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (whole, ref: string) => {
+        if (ref[0] !== '#') return PREDEFINED_ENTITIES[ref];
+        const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    });
+
+const decodeTree = (value: any): any => {
+    if (typeof value === 'string') return decodeEntities(value);
+    if (Array.isArray(value)) return value.map(decodeTree);
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, decodeTree(v)]));
+    }
+    return value;
+};
+
+/**
+ * Parses XML into a plain object
+ * A DTD or an entity declaration is refused (XmlDtdError): nothing is ever expanded or fetched. The predefined
+ * (&amp; &lt; &gt; &quot; &apos;) and numeric character references are decoded; other references stay as text.
+ * @param {string} xml - XML string
+ * @returns {any} - Parsed object
+ * @throws {XmlDtdError} - On <!DOCTYPE or <!ENTITY
+ */
+export function parseXML(xml: string): any {
+    if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new XmlDtdError();
+    return decodeTree(parseXMLTree(xml));
 }

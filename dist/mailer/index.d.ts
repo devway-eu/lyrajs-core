@@ -23,7 +23,11 @@ declare class Mailer {
      * const mail = new Mail('user@example.com', 'Subject', '<p>Body</p>')
      * await mailer.send(mail)
      */
-    send(mail: Mail): Promise<void>;
+    /**
+     * Sends a mail
+     * @returns nodemailer's info (messageId, accepted, rejected, envelope...)
+     */
+    send(mail: Mail): Promise<import("nodemailer/lib/smtp-transport").SentMessageInfo>;
     /**
      * Adds an email to the queue for bulk sending
      * @param {Mail} email - Mail object to queue

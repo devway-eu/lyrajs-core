@@ -127,3 +127,73 @@ export class InternalServerErrorException extends HttpException {
     super(message, HTTP_STATUS.INTERNAL_SERVER_ERROR, errors)
   }
 }
+
+/**
+ * TooManyRequestsException class
+ * Thrown when a rate limit is exceeded (429 Too Many Requests)
+ * `retryAfter` (seconds) is added to the error handler's JSON answer
+ */
+export class TooManyRequestsException extends HttpException {
+  public retryAfter?: number
+
+  /**
+   * Creates a new TooManyRequestsException
+   * @param {string} message - Error message (default: 'Too Many Requests')
+   * @param {number} retryAfter - Optional number of seconds to wait before retrying
+   * @param {Error} errors - Optional nested error
+   * @example
+   * throw new TooManyRequestsException('Too many attempts, please try again later', 60)
+   */
+  constructor(message: string = "Too Many Requests", retryAfter?: number, errors?: Error) {
+    super(message, HTTP_STATUS.TOO_MANY_REQUESTS, errors)
+    this.retryAfter = retryAfter
+  }
+}
+
+/**
+ * ConflictException class
+ * Thrown when a request conflicts with the current state, e.g. a duplicate of a unique row (409 Conflict)
+ */
+export class ConflictException extends HttpException {
+  /**
+   * Creates a new ConflictException
+   * @param {string} message - Error message (default: 'Conflict')
+   * @param {Error} errors - Optional nested error (e.g. the driver's duplicate-key error)
+   * @example
+   * if (isUniqueViolation(error, "idx_follow_follower_followed")) throw new ConflictException("Already following")
+   */
+  constructor(message: string = "Conflict", errors?: Error) {
+    super(message, HTTP_STATUS.CONFLICT, errors)
+  }
+}
+
+/**
+ * ServiceUnavailableException class
+ * Thrown when a dependency the request needs is down (503 Service Unavailable): clients keep their state and retry
+ */
+export class ServiceUnavailableException extends HttpException {
+  /**
+   * Creates a new ServiceUnavailableException
+   * @param {string} message - Error message (default: 'Service Unavailable')
+   * @param {Error} errors - Optional nested error (the dependency's)
+   * @example
+   * throw new ServiceUnavailableException("Authentication is temporarily unavailable")
+   */
+  constructor(message: string = "Service Unavailable", errors?: Error) {
+    super(message, HTTP_STATUS.SERVICE_UNAVAILABLE, errors)
+  }
+}
+
+/**
+ * PayloadTooLargeException class
+ * Thrown when a request body is over the size limit (413 Payload Too Large)
+ */
+export class PayloadTooLargeException extends HttpException {
+  /**
+   * @param {string} message - Error message (default: 'Payload Too Large')
+   * @param {Error} errors - Optional nested error
+   */
+  constructor(message: string = "Payload Too Large", errors?: Error) {
+    super(message, HTTP_STATUS.PAYLOAD_TOO_LARGE, errors)
+  }
+}

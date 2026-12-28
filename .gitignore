@@ -58,3 +58,5 @@ coverage/
 # Package files
 *.tgz
 *.tar.gz
+# Temporary test projects (tests/helpers/tmpProject.ts)
+tests/tmp-project-*/

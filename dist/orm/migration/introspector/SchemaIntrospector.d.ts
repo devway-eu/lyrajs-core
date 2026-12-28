@@ -20,6 +20,11 @@ export declare class SchemaIntrospector {
      */
     private getColumns;
     /**
+     * Columns with a json_valid() check constraint (MariaDB's JSON columns). Servers without that information_schema
+     * table (MySQL < 8.0.16) or without TABLE_NAME in it (MySQL) answer an error: no such columns, MySQL has a JSON type.
+     */
+    private getJsonCheckedColumns;
+    /**
      * Get all indexes for a specific table
      */
     private getIndexes;

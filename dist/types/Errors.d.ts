@@ -1,9 +1,9 @@
-import { ForbiddenException, HttpException, InternalServerErrorException, NotFoundException, UnauthorizedException, ValidationException } from "../errors/index.js";
+import { ConflictException, ForbiddenException, HttpException, InternalServerErrorException, NotFoundException, TooManyRequestsException, UnauthorizedException, ValidationException } from "../errors/index.js";
 /**
  * Union type of all HTTP exception types
  * Includes all custom HTTP exceptions plus generic Error
  */
-export type HttpExceptionType = HttpException | UnauthorizedException | ForbiddenException | NotFoundException | ValidationException | InternalServerErrorException | Error;
+export type HttpExceptionType = HttpException | UnauthorizedException | ForbiddenException | NotFoundException | ValidationException | ConflictException | TooManyRequestsException | InternalServerErrorException | Error;
 /**
  * Error response structure for HTTP error responses
  * Standardized format returned by error handler middleware
@@ -19,4 +19,6 @@ export interface ErrorResponse {
     timestamp?: string;
     /** Unique request identifier for tracking */
     requestId?: string;
+    /** Seconds to wait before retrying (429 answers) */
+    retryAfter?: number;
 }

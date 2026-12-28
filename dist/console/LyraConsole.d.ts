@@ -57,61 +57,61 @@ declare class LyraConsoleClass {
     /**
      * Logs general informational messages in white
      * Groups multiple strings together with optional icon prefix
-     * @param {...string[]} strings - Messages to log
+     * @param {...unknown[]} messages - Messages to log
      * @example
      * LyraConsole.log('Application started')
      * LyraConsole.log('Header', 'Detail 1', 'Detail 2')
      */
-    log(...strings: string[]): void;
+    log(...messages: unknown[]): void;
     /**
      * Logs warning messages in yellow with warning icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Warning messages to display
+     * @param {...unknown[]} messages - Warning messages to display
      * @example
      * LyraConsole.warn('Deprecated method used')
      * LyraConsole.warn('Warning', 'Configuration missing', 'Using defaults')
      */
-    warn(...strings: string[]): void;
+    warn(...messages: unknown[]): void;
     /**
      * Logs error messages in red with error icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Error messages to display
+     * @param {...unknown[]} messages - Error messages to display
      * @example
      * LyraConsole.error('Database connection failed')
      * LyraConsole.error('Error', 'Invalid credentials', 'Please check your settings')
      */
-    error(...strings: string[]): void;
+    error(...messages: unknown[]): void;
     /**
      * Logs informational messages in blue with info icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Informational messages to display
+     * @param {...unknown[]} messages - Informational messages to display
      * @example
      * LyraConsole.info('Server running on port 3000')
      * LyraConsole.info('Info', 'Connected to database', 'Migrations applied')
      */
-    info(...strings: string[]): void;
+    info(...messages: unknown[]): void;
     /**
      * Logs success messages in green with checkmark icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Success messages to display
+     * @param {...unknown[]} messages - Success messages to display
      * @example
      * LyraConsole.success('Migration completed successfully')
      * LyraConsole.success('Success', 'All tests passed', 'Build completed')
      */
-    success(...strings: string[]): void;
+    success(...messages: unknown[]): void;
     /**
      * Logs debug messages in magenta with gear icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Debug messages to display
+     * @param {...unknown[]} messages - Debug messages to display
      * @example
      * LyraConsole.debug('Query executed: SELECT * FROM users')
      * LyraConsole.debug('Debug', 'Variable value:', 'x = 42')
      */
-    debug(...strings: string[]): void;
+    debug(...messages: unknown[]): void;
     /**
      * Logs assertion messages in cyan with exclamation icon
      * Groups multiple strings together when provided
-     * @param {...string[]} strings - Assertion messages to display
+     * @param {...unknown[]} messages - Assertion messages to display
      * @example
      * LyraConsole.assert('Value should not be null')
      * LyraConsole.assert('Assertion', 'Expected: 10', 'Actual: 5')

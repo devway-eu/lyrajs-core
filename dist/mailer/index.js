@@ -1,3 +1,4 @@
+import { Mail } from "./Mail.js";
 import { Transporter, verifyMailerConnection } from "./Transporter.js";
 export { verifyMailerConnection };
 /**
@@ -24,8 +25,12 @@ class Mailer {
      * const mail = new Mail('user@example.com', 'Subject', '<p>Body</p>')
      * await mailer.send(mail)
      */
+    /**
+     * Sends a mail
+     * @returns nodemailer's info (messageId, accepted, rejected, envelope...)
+     */
     async send(mail) {
-        await this.transporter.sendMail(mail);
+        return this.transporter.sendMail(mail instanceof Mail ? mail.toMessage() : mail);
     }
     /**
      * Adds an email to the queue for bulk sending
@@ -49,7 +54,7 @@ class Mailer {
      */
     async sendBulk() {
         for (const mail of this.mails) {
-            await this.transporter.sendMail(mail);
+            await this.send(mail);
         }
         this.mails = [];
     }

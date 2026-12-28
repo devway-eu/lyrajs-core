@@ -1,55 +1,50 @@
 import 'reflect-metadata';
 import { Container } from '../server/index.js';
-/** Dependency injection container for managing services, repositories, and controllers */
+export type InjectableType = 'service' | 'repository';
+/**
+ * DIContainer
+ * Holds the services and repositories (and registered instances: mailer, logger, third-party libraries) and injects
+ * them as properties (`this.userService`, `this.mailer`) into services, repositories, controllers and jobs.
+ * Injection never hides a member the target already has: a method, or an own field whose value isn't undefined (a
+ * field declared only for typing, `mailer!: Mailer`, is filled). A kept member is warned once per class and name.
+ */
 export declare class DIContainer extends Container {
     private instances;
     private services;
     private repositories;
+    private static warnedKept;
     /**
-     * Register a class as a service or repository
-     * @param {new (...args: any[]) => T} ClassType - Class constructor to register
-     * @returns {void}
-     * @template T
+     * Registers a class (one instance, created now)
+     * @param ClassType - Class to register
+     * @param type - 'service' or 'repository'; by default from its metadata, else 'repository' when it extends
+     *   Repository, 'service' otherwise
      */
-    register<T>(ClassType: new (...args: any[]) => T): void;
-    /**
-     * Inject dependencies into all registered services and repositories
-     * Should be called after all services/repositories are registered
-     * @returns {void}
-     */
+    register<T>(ClassType: new (...args: any[]) => T, type?: InjectableType): void;
+    /** Property name a class is injected as: UserService → userService */
+    static propertyNameOf(ClassType: {
+        name: string;
+    }): string;
     injectAll(): void;
-    /**
-     * Inject services and repositories into an instance as direct properties
-     * @param {any} instance - Instance to inject dependencies into
-     * @returns {void}
-     */
     private injectDependencies;
     /**
-     * Register a custom instance with a specific name
-     * @param {string} name - Property name (e.g., 'stripeService')
-     * @param {any} instance - Instance to register
-     * @param {'service' | 'repository'} [type='service'] - Instance type
-     * @returns {void}
+     * Injects one dependency, unless the target already has that member
+     * - own property: injected when its value is undefined (declared only for typing, e.g. under
+     *   useDefineForClassFields); kept when it has a value or an accessor; already injected (non-configurable): skipped
+     * - inherited member (a method, a getter): kept
      */
-    registerInstance(name: string, instance: any, type?: 'service' | 'repository'): void;
+    private injectOne;
+    private warnKept;
+    registerInstance(name: string, instance: any, type?: InjectableType): void;
+    /** Tells whether a name is registered (service, repository or instance) */
+    has(name: string): boolean;
+    /** The registered service, repository or instance of that name, or undefined */
+    get(name: string): any;
     /**
-     * Resolve a class with its dependencies
-     * @param {new (...args: any[]) => T} ClassType - Class constructor to resolve
-     * @returns {T} - Resolved instance with injected dependencies
-     * @template T
+     * The instance of a class: the registered one, or a new one (with @Inject properties for injectable classes)
+     * @param ClassType - Class
+     * @param injectable - Treat it as injectable even without @Injectable (discovered and registered classes)
      */
-    resolve<T>(ClassType: new (...args: any[]) => T): T;
-    /**
-     * Inject services and repositories into a controller instance
-     * @param {any} controller - Controller instance
-     * @returns {void}
-     */
+    resolve<T>(ClassType: new (...args: any[]) => T, injectable?: boolean): T;
     injectIntoController(controller: any): void;
-    /**
-     * Check if a class extends a specific base class
-     * @param {any} ClassType - Class to check
-     * @param {any} BaseClass - Base class to check against
-     * @returns {boolean} - True if ClassType extends BaseClass
-     */
     extendsClass(ClassType: any, BaseClass: any): boolean;
 }

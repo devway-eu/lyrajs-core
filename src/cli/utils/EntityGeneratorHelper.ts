@@ -22,7 +22,10 @@ export class EntityGeneratorHelper {
    * @returns {string} - Import statements code
    */
   static importsString = (properties: ColumnType[] = []) => {
-    let imports = `import { Column, Entity, Table } from "@lyra-js/core"\n`
+    // Json types JSON columns (see Json<T>): imported only when the entity has one
+    const coreNames = ["Column", "Entity", "Table"]
+    if (properties.some((prop) => prop.type.toLowerCase() === "json")) coreNames.push("Json")
+    let imports = `import { ${coreNames.sort().join(", ")} } from "@lyra-js/core"\n`
 
     const entityImports = new Set<string>()
 
@@ -102,6 +105,22 @@ export class EntityGeneratorHelper {
    * @param {ColumnType} property - Property definition
    * @returns {string} - Property declaration code
    */
+  /**
+   * Adds a name to the file's `import { ... } from "@lyra-js/core"` (kept sorted) if it isn't there
+   * @param {string} content - Entity file content
+   * @param {string} name - Name to import
+   * @returns {string} - Updated content
+   */
+  static ensureCoreImport = (content: string, name: string): string => {
+    const importPattern = /import \{([^}]+)\} from ["']@lyra-js\/core["']/
+    const match = content.match(importPattern)
+    if (!match) return `import { ${name} } from "@lyra-js/core"\n` + content
+    const names = match[1].split(",").map((n) => n.trim()).filter(Boolean)
+    if (names.includes(name)) return content
+    names.push(name)
+    return content.replace(importPattern, `import { ${names.sort().join(", ")} } from "@lyra-js/core"`)
+  }
+
   static propertyString = (property: ColumnType) => {
     let propertyString = "  " + property.name + ": "
     switch (property.type.toLowerCase()) {
@@ -130,12 +149,15 @@ export class EntityGeneratorHelper {
       case "text":
       case "mediumtext":
       case "longtext":
-      case "json":
       case "tinyblob":
       case "blob":
       case "mediumblob":
       case "longblob":
         propertyString += `string` + (property.nullable ? ` | null` : ``) + (property.nullable ? ` = null` : ``)
+        break
+      case "json":
+        // The decoded value (save() encodes it, repositories decode it): never a JSON string
+        propertyString += `Json` + (property.nullable ? ` | null = null` : ``)
         break
       case "bool":
         propertyString +=
@@ -278,6 +300,11 @@ export class EntityGeneratorHelper {
     const fromConstructor = existingContent.substring(constructorMatch.index)
 
     let updatedContent = beforeConstructor + newPropertiesCode + fromConstructor
+
+    // A new JSON column needs Json in the @lyra-js/core import
+    if (newProperties.some((prop) => prop.type.toLowerCase() === "json")) {
+      updatedContent = EntityGeneratorHelper.ensureCoreImport(updatedContent, "Json")
+    }
 
     // DO NOT add manyToMany metadata to the current entity
     // Metadata will be added to the related entities via updateRelatedEntitiesWithInverseProperties

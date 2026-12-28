@@ -23,6 +23,12 @@ export type ColumnType = {
     onDelete?: ConstraintType;
     onUpdate?: ConstraintType;
     default?: StdNativeType;
+    /**
+     * Primary key strategy (on the pk column): "increment" (integer keys by default, AUTO_INCREMENT), "uuid" (a UUID
+     * generated on insert; a char / varchar column of 36+ characters) or false (assigned by the app; non-integer keys by
+     * default). Decides what save() does (see Repository.save).
+     */
+    generated?: "increment" | "uuid" | false;
     enumValues?: string[];
     inverseRelation?: {
         propertyName: string;

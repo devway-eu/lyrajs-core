@@ -1,8 +1,10 @@
 import {
+  ConflictException,
   ForbiddenException,
   HttpException,
   InternalServerErrorException,
   NotFoundException,
+  TooManyRequestsException,
   UnauthorizedException,
   ValidationException
 } from "@/core/errors"
@@ -17,6 +19,8 @@ export type HttpExceptionType =
   | ForbiddenException
   | NotFoundException
   | ValidationException
+  | ConflictException
+  | TooManyRequestsException
   | InternalServerErrorException
   | Error
 
@@ -35,4 +39,6 @@ export interface ErrorResponse {
   timestamp?: string
   /** Unique request identifier for tracking */
   requestId?: string
+  /** Seconds to wait before retrying (429 answers) */
+  retryAfter?: number
 }

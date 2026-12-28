@@ -3,7 +3,9 @@ import * as assert from "node:assert"
 import * as fs from "fs"
 import * as path from "path"
 import { Scheduler, JobBase, Job, isJob, getJobName, Schedule, getAllSchedules } from "../src/scheduler/index.js"
-import { DIContainer } from "../src/server/DIContainer.js"
+import type { DIContainer } from "../src/server/DIContainer.js"
+
+import { enterTmpProject } from "./helpers/tmpProject.ts"
 
 describe("Scheduler", () => {
   let scheduler: Scheduler
@@ -328,10 +330,16 @@ describe("Scheduler", () => {
   })
 
   describe("DI Container Integration", () => {
-    it("should inject dependencies into jobs", async () => {
-      // Register a mock service
+    it("should inject dependencies into jobs", async (t) => {
+      // Register a mock service in a real container (the suite's container is a stub without registerInstance)
       const mockService = { getData: () => "test data" }
-      diContainer.registerInstance("testService", mockService)
+      // DIContainer loads the framework, which reads config/*.yaml on import
+      const leave = enterTmpProject()
+      t.after(leave)
+      const { DIContainer: RealDIContainer } = await import("../src/server/DIContainer.ts")
+      const container = new RealDIContainer()
+      container.registerInstance("testService", mockService)
+      const diScheduler = new Scheduler(container)
 
       @Job()
       class DITestJob extends JobBase {
@@ -343,10 +351,13 @@ describe("Scheduler", () => {
         }
       }
 
-      await scheduler.registerJob(DITestJob)
-      const schedules = scheduler.getAllSchedules()
+      await diScheduler.registerJob(DITestJob)
+      const schedules = diScheduler.getAllSchedules()
 
       assert.strictEqual(schedules.length, 1)
+      const job = (diScheduler as any).jobs.get("DITestJob")
+      assert.strictEqual(job.instance.testService, mockService)
+      assert.strictEqual(await job.instance.testMethod(), "test data")
     })
   })
 
@@ -357,8 +368,10 @@ describe("Scheduler", () => {
       assert.ok(true)
     })
 
-    it("should handle job execution errors", async () => {
+    it("should handle job execution errors", async (t) => {
       let errorThrown = false
+      // "* * * * *" runs every 60 s: advance mocked timers instead of waiting a minute
+      t.mock.timers.enable({ apis: ["setInterval"] })
 
       @Job()
       class ErrorJob extends JobBase {
@@ -372,8 +385,9 @@ describe("Scheduler", () => {
       await scheduler.registerJob(ErrorJob)
       await scheduler.start()
 
-      // Wait for execution
-      await new Promise(resolve => setTimeout(resolve, 1100))
+      // One interval elapses, then let the async execution settle
+      t.mock.timers.tick(60 * 1000)
+      await new Promise(resolve => setImmediate(resolve))
 
       scheduler.stop()
 

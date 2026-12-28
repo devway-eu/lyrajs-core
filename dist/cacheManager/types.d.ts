@@ -13,7 +13,8 @@ export interface SliceConfigType {
     schema: CacheSchemaType;
 }
 export type CacheHookResult<T = any> = {
-    cachedData: null | (() => Promise<T>);
+    /** The cached value, or null on a miss (or while Redis is unreachable) */
+    cachedData: T | null;
     dataKey: string;
     setCachedData: (data: T) => Promise<void>;
     invalidateCachedData: () => Promise<number>;

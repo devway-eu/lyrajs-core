@@ -43,6 +43,13 @@ export declare class EntityGeneratorHelper {
      * @param {ColumnType} property - Property definition
      * @returns {string} - Property declaration code
      */
+    /**
+     * Adds a name to the file's `import { ... } from "@lyra-js/core"` (kept sorted) if it isn't there
+     * @param {string} content - Entity file content
+     * @param {string} name - Name to import
+     * @returns {string} - Updated content
+     */
+    static ensureCoreImport: (content: string, name: string) => string;
     static propertyString: (property: ColumnType) => string;
     /**
      * Generates property with decorator and declaration

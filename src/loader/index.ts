@@ -12,44 +12,36 @@ export {Lyra} from "./configLoader"
 let _AppFixtures: any = null
 let _User: any = null
 let _userRepository: any = null
-let _loading = false
+let _loading: Promise<void> | null = null
 
 /**
- * Ensures all default modules are loaded
- * Loads AppFixtures, User entity, and UserRepository on first call
- * Subsequent calls are no-ops
+ * Loads AppFixtures, User and UserRepository once; every caller waits for the same load (a caller arriving while it
+ * ran used to get nothing: the first authenticated requests after startup were treated as anonymous)
  * @private
  */
-async function ensureLoaded() {
-  if (_loading) return
-  _loading = true
+function ensureLoaded(): Promise<void> {
+  _loading ??= (async () => {
+    try {
+      _AppFixtures = await ProjectModuleLoader.loadProjectFixtures()
+    } catch {
+      _AppFixtures = undefined
+    }
 
-  try {
-    _AppFixtures = await ProjectModuleLoader.loadProjectFixtures()
-  } catch {
-    _AppFixtures = undefined
-  }
+    try {
+      _User = await ProjectModuleLoader.loadProjectEntity('User')
+    } catch {
+      _User = undefined
+    }
 
-  try {
-    _User = await ProjectModuleLoader.loadProjectEntity('User')
-  } catch {
-    _User = undefined
-  }
-
-  try {
-    _userRepository = await ProjectModuleLoader.loadProjectRepository('UserRepository')
-  } catch {
-    _userRepository = undefined
-  }
+    try {
+      _userRepository = await ProjectModuleLoader.loadProjectRepository('UserRepository')
+    } catch {
+      _userRepository = undefined
+    }
+  })()
+  return _loading
 }
 
-/**
- * Asynchronously retrieves the AppFixtures module
- * Triggers lazy loading if not already loaded
- * @returns {Promise<any>} - AppFixtures module or undefined
- * @example
- * const fixtures = await getAppFixtures()
- */
 export const getAppFixtures = async () => {
   await ensureLoaded()
   return _AppFixtures

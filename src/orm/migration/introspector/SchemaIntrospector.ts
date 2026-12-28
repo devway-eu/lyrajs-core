@@ -69,12 +69,17 @@ export class SchemaIntrospector {
       SELECT
         COLUMN_NAME as name,
         DATA_TYPE as type,
+        COLUMN_TYPE as columnType,
         CHARACTER_MAXIMUM_LENGTH as length,
+        NUMERIC_PRECISION as \`precision\`,
+        NUMERIC_SCALE as scale,
         IS_NULLABLE as nullable,
         COLUMN_DEFAULT as defaultValue,
         COLUMN_KEY as columnKey,
         EXTRA as extra,
-        COLUMN_COMMENT as comment
+        COLUMN_COMMENT as comment,
+        CHARACTER_SET_NAME as charset,
+        COLLATION_NAME as collation
       FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE()
       AND TABLE_NAME = ?
@@ -83,18 +88,66 @@ export class SchemaIntrospector {
 
     // Handle mysql2 result format [rows, fields]
     const rows = Array.isArray(result[0]) ? result[0] : result
+    const jsonColumns = await this.getJsonCheckedColumns(tableName)
 
-    return rows.map((row: any) => ({
-      name: row.name,
-      type: row.type ? row.type.toLowerCase() : 'varchar',
-      length: row.length,
-      nullable: row.nullable === 'YES',
-      default: row.defaultValue,
-      primary: row.columnKey === 'PRI',
-      unique: row.columnKey === 'UNI',
-      autoIncrement: row.extra ? row.extra.toLowerCase().includes('auto_increment') : false,
-      comment: row.comment || ''
-    }))
+    return rows.map((row: any) => {
+      const dataType = row.type ? String(row.type).toLowerCase() : 'varchar'
+      const columnType = row.columnType ? String(row.columnType) : dataType
+      const extra = row.extra ? String(row.extra) : ''
+      // MariaDB stores JSON as LONGTEXT with a json_valid() check
+      const isJson = dataType === 'json' || (dataType === 'longtext' && jsonColumns.has(row.name))
+      const onUpdate = extra.match(/on update (current_timestamp(?:\((\d*)\))?)/i)
+      const enumMatch = columnType.match(/^(?:enum|set)\((.*)\)$/i)
+
+      const column: ColumnDefinition = {
+        name: row.name,
+        type: isJson ? 'json' : dataType,
+        columnType: isJson ? 'json' : columnType,
+        length: row.length === null || row.length === undefined ? undefined : Number(row.length),
+        nullable: row.nullable === 'YES',
+        default: row.defaultValue,
+        primary: row.columnKey === 'PRI',
+        unique: row.columnKey === 'UNI',
+        autoIncrement: extra.toLowerCase().includes('auto_increment'),
+        comment: row.comment || '',
+        unsigned: /unsigned/i.test(columnType),
+        charset: isJson ? undefined : row.charset || undefined,
+        collation: isJson ? undefined : row.collation || undefined,
+        onUpdate: onUpdate ? (onUpdate[2] ? `CURRENT_TIMESTAMP(${onUpdate[2]})` : 'CURRENT_TIMESTAMP') : undefined
+      }
+      if (dataType === 'decimal' || dataType === 'numeric') {
+        column.precision = row.precision === null || row.precision === undefined ? undefined : Number(row.precision)
+        column.scale = row.scale === null || row.scale === undefined ? undefined : Number(row.scale)
+      }
+      if (enumMatch) {
+        column.enumValues = [...enumMatch[1].matchAll(/'((?:[^']|'')*)'/g)].map(m => m[1].replace(/''/g, "'"))
+      }
+      return column
+    })
+  }
+
+  /**
+   * Columns with a json_valid() check constraint (MariaDB's JSON columns). Servers without that information_schema
+   * table (MySQL < 8.0.16) or without TABLE_NAME in it (MySQL) answer an error: no such columns, MySQL has a JSON type.
+   */
+  private async getJsonCheckedColumns(tableName: string): Promise<Set<string>> {
+    try {
+      const result = await this.connection.query(`
+        SELECT CONSTRAINT_NAME as name, CHECK_CLAUSE as clause
+        FROM information_schema.CHECK_CONSTRAINTS
+        WHERE CONSTRAINT_SCHEMA = DATABASE()
+        AND TABLE_NAME = ?
+      `, [tableName])
+      const rows = Array.isArray(result[0]) ? result[0] : result
+      const columns = new Set<string>()
+      for (const row of rows) {
+        const match = String(row.clause ?? '').match(/json_valid\(\s*`?([^`)\s]+)`?\s*\)/i)
+        if (match) columns.add(match[1])
+      }
+      return columns
+    } catch {
+      return new Set()
+    }
   }
 
   /**

@@ -6,6 +6,8 @@ export * from './DIContainer.js';
 export * from './LyraServer.js';
 export * from './MultipartParser.js';
 export * from './rateLimit.js';
+export * from './rateLimitStores.js';
+export * from './clientIp.js';
 export * from './Router.js';
 export * from './Service.js';
 export * from './serverTypes.js';

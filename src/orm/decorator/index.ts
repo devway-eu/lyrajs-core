@@ -2,10 +2,35 @@ import "reflect-metadata"
 
 import { ColumnType } from "@/core/orm"
 
-export function Table() {
+/**
+ * An index declared on @Table: a column list, or a name and columns
+ * Default name: idx_<table>_<col1>_<col2> (shortened with a hash past MySQL's 64 characters)
+ */
+export type TableIndexDeclaration = string[] | { name?: string; columns: string[] }
+
+export type TableOptions = {
+  /** Composite unique indexes (a single column can use @Column({ unique: true })) */
+  unique?: TableIndexDeclaration[]
+  /** Composite (non-unique) indexes */
+  indexes?: TableIndexDeclaration[]
+}
+
+/**
+ * Marks a class as an entity (table named after the class, lowercased)
+ * @param {TableOptions} [options] - Composite indexes, built into migrations
+ * @example
+ * @Table({ unique: [["requester", "addressee"]] })
+ * export class Contact extends Entity<Contact> { ... }
+ */
+export function Table(options: TableOptions = {}) {
   return (target: { name: string }) => {
     const tableName = Reflect.getMetadata("entity:table", target) || target.name.toLowerCase()
     Reflect.defineMetadata("entity:table", tableName, target)
+    const declared = [
+      ...(options?.unique ?? []).map((declaration) => ({ declaration, unique: true })),
+      ...(options?.indexes ?? []).map((declaration) => ({ declaration, unique: false }))
+    ]
+    Reflect.defineMetadata("entity:indexes", declared, target)
   }
 }
 

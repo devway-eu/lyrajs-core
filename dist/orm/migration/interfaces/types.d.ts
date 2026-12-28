@@ -15,6 +15,17 @@ export interface ColumnDefinition {
     autoIncrement: boolean;
     comment?: string;
     enumValues?: string[];
+    /** decimal(p, s) */
+    precision?: number;
+    scale?: number;
+    /** Read from the database (entities don't model them): restated in MODIFY / CHANGE COLUMN */
+    unsigned?: boolean;
+    charset?: string;
+    collation?: string;
+    /** ON UPDATE expression (e.g. CURRENT_TIMESTAMP), read from the database */
+    onUpdate?: string;
+    /** Full column type from the database (information_schema COLUMN_TYPE, e.g. "varchar(255)", "int unsigned") */
+    columnType?: string;
 }
 /**
  * Index definition from database introspection or entity metadata
@@ -57,13 +68,26 @@ export interface ColumnRename {
     from: string;
     to: string;
     confidence: number;
+    /** The column in the database, and as the entity declares it: CHANGE COLUMN writes the full definition */
+    fromDefinition?: ColumnDefinition;
+    toDefinition?: ColumnDefinition;
+}
+/** Why a column change can fail or lose data, and the query that finds the rows in the way (null: no single query) */
+export interface NarrowingIssue {
+    reason: string;
+    query: string | null;
 }
 export interface ColumnChange {
     table: string;
     column: string;
-    changeType: 'TYPE_CHANGE' | 'NULLABLE_CHANGE' | 'DEFAULT_CHANGE';
+    changeType: 'TYPE_CHANGE' | 'NULLABLE_CHANGE' | 'DEFAULT_CHANGE' | 'AUTO_INCREMENT_CHANGE';
     from: any;
     to: any;
+    /** Full definitions before (database) and after (entity): MODIFY COLUMN and down() use them */
+    fromDefinition?: ColumnDefinition;
+    toDefinition?: ColumnDefinition;
+    /** Narrowing issues of the column's change (the same list on each of its entries); non-empty: destructive */
+    narrowing?: NarrowingIssue[];
 }
 export interface ColumnToAdd {
     table: string;
@@ -76,10 +100,24 @@ export interface ColumnToRemove {
 export interface IndexToAdd {
     table: string;
     index: IndexDefinition;
+    /** Index of the same name with another definition, replaced by this one in a single ALTER TABLE */
+    replaces?: IndexDefinition;
 }
+/**
+ * Why an index is removed
+ * - duplicate: another index with the same columns and uniqueness stays (no uniqueness lost)
+ * - not_declared: the entities don't declare it (anymore)
+ * - replaced: an index of the same name with another definition takes its place (see IndexToAdd.replaces)
+ */
+export type IndexRemovalReason = 'duplicate' | 'not_declared' | 'replaced';
 export interface IndexToRemove {
     table: string;
     index: string;
+    /** Full definition of the removed index (used by down() to restore it) */
+    definition?: IndexDefinition;
+    reason?: IndexRemovalReason;
+    /** True when no remaining unique index enforces the uniqueness this index enforced */
+    losesUniqueness?: boolean;
 }
 export interface ForeignKeyToAdd {
     table: string;
@@ -104,6 +142,15 @@ export interface SchemaDiff {
     indexesToRemove: IndexToRemove[];
     foreignKeysToAdd: ForeignKeyToAdd[];
     foreignKeysToRemove: ForeignKeyToRemove[];
+    /**
+     * Foreign keys on changed columns (either side): dropped before MODIFY / CHANGE COLUMN and added back after.
+     * `before` is the key as in the database, `after` the same key with renamed columns applied.
+     */
+    foreignKeysAroundColumnChanges?: {
+        table: string;
+        before: ForeignKeyDefinition;
+        after: ForeignKeyDefinition;
+    }[];
     isEmpty(): boolean;
     isDestructive(): boolean;
 }

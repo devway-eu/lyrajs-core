@@ -8,12 +8,15 @@ import {
   ColumnChange,
   ColumnToAdd,
   ColumnToRemove,
+  ForeignKeyDefinition,
+  IndexDefinition,
   IndexToAdd,
   IndexToRemove,
   ForeignKeyToAdd,
   ForeignKeyToRemove
 } from '../interfaces/types'
 import { RenameDetector } from '../detector/RenameDetector'
+import { compareColumns, narrowingIssues, sqlType } from './columnDefinition'
 
 /**
  * SchemaDiffer
@@ -28,8 +31,10 @@ export class SchemaDiffer {
   }
   /**
    * Compare current and desired schemas
+   * @param options.rejectedColumnRenames - Renames the developer rejected ("table.from>to"): a drop + add instead
    */
-  diff(current: DatabaseSchema, desired: DatabaseSchema): SchemaDiff {
+  diff(current: DatabaseSchema, desired: DatabaseSchema, options: { rejectedColumnRenames?: string[] } = {}): SchemaDiff {
+    const rejected = new Set(options.rejectedColumnRenames ?? [])
     const result = new SchemaDiffResult()
 
     // Tables
@@ -52,13 +57,19 @@ export class SchemaDiffer {
         .map(colName => currentTable.columns.find(c => c.name === colName))
         .filter(col => col !== undefined) as ColumnDefinition[]
 
-      const columnRenames = this.renameDetector.detectColumnRenames(
-        tableName,
-        removedColumnDefs,
-        columnsToAdd
-      )
+      const columnRenames = this.renameDetector
+        .detectColumnRenames(tableName, removedColumnDefs, columnsToAdd)
+        .filter(r => !rejected.has(`${r.table}.${r.from}>${r.to}`))
 
+      // Full definitions on each rename: CHANGE COLUMN restates the whole column
+      for (const rename of columnRenames) {
+        rename.fromDefinition = currentTable.columns.find(c => c.name === rename.from)
+        rename.toDefinition = desiredTable.columns.find(c => c.name === rename.to)
+      }
       result.columnsToRename.push(...columnRenames)
+
+      // Indexes and foreign keys follow a rename (CHANGE COLUMN updates them): compare with the renamed columns
+      const renamedCurrent = this.applyColumnRenames(currentTable, columnRenames)
 
       // Filter out detected renames from additions and removals
       const renamedFrom = new Set(columnRenames.map(r => r.from))
@@ -86,34 +97,115 @@ export class SchemaDiffer {
         ...change
       })))
 
-      // Indexes
-      const indexesToAdd = this.findNewIndexes(currentTable, desiredTable)
-      result.indexesToAdd.push(...indexesToAdd.map(idx => ({
-        table: tableName,
-        index: idx
-      })))
+      // Indexes (compared by definition: columns + uniqueness, then by name)
+      const indexChanges = this.diffIndexes(tableName, renamedCurrent, desiredTable)
+      result.indexesToAdd.push(...indexChanges.toAdd)
+      result.indexesToRemove.push(...indexChanges.toRemove)
 
-      const indexesToRemove = this.findRemovedIndexes(currentTable, desiredTable)
-      result.indexesToRemove.push(...indexesToRemove.map(idxName => ({
-        table: tableName,
-        index: idxName
-      })))
-
-      // Foreign keys
-      const foreignKeysToAdd = this.findNewForeignKeys(currentTable, desiredTable)
+      // Foreign keys (compared by definition, after renames)
+      const foreignKeysToAdd = this.findNewForeignKeys(renamedCurrent, desiredTable)
       result.foreignKeysToAdd.push(...foreignKeysToAdd.map(fk => ({
         table: tableName,
         foreignKey: fk
       })))
 
-      const foreignKeysToRemove = this.findRemovedForeignKeys(currentTable, desiredTable)
+      const foreignKeysToRemove = this.findRemovedForeignKeys(renamedCurrent, desiredTable)
       result.foreignKeysToRemove.push(...foreignKeysToRemove.map(fkName => ({
         table: tableName,
         foreignKey: fkName
       })))
     }
 
+    this.checkReferencedTypeChanges(current, desired, result)
+    result.foreignKeysAroundColumnChanges = this.foreignKeysAround(current, result)
+
     return result
+  }
+
+  /**
+   * Foreign keys of the database on a modified column, or on a renamed column whose type changes, on either side
+   * (referencing or referenced): MySQL refuses to change a column a foreign key relies on. Keys the diff drops anyway
+   * are left out.
+   */
+  private foreignKeysAround(current: DatabaseSchema, result: SchemaDiffResult) {
+    const touched = new Set<string>()
+    for (const change of result.columnsToModify as ColumnChange[]) touched.add(`${change.table}.${change.column}`)
+    const renames = result.columnsToRename as ColumnRename[]
+    for (const rename of renames) {
+      if (rename.fromDefinition && rename.toDefinition && compareColumns(rename.fromDefinition, rename.toDefinition).type) {
+        touched.add(`${rename.table}.${rename.from}`)
+      }
+    }
+    if (touched.size === 0) return []
+
+    const dropped = new Set((result.foreignKeysToRemove as { table: string; foreignKey: string }[]).map(r => `${r.table}.${r.foreignKey}`))
+    const renamedTo = new Map(renames.map(r => [`${r.table}.${r.from}`, r.to]))
+    const around: { table: string; before: ForeignKeyDefinition; after: ForeignKeyDefinition }[] = []
+
+    for (const table of current.getTables()) {
+      for (const fk of table.foreignKeys) {
+        if (dropped.has(`${table.name}.${fk.name}`)) continue
+        const own = `${table.name}.${fk.column}`
+        const referenced = `${fk.referencedTable}.${fk.referencedColumn}`
+        if (!touched.has(own) && !touched.has(referenced)) continue
+        around.push({
+          table: table.name,
+          before: fk,
+          after: {
+            ...fk,
+            column: renamedTo.get(own) ?? fk.column,
+            referencedColumn: renamedTo.get(referenced) ?? fk.referencedColumn
+          }
+        })
+      }
+    }
+    return around
+  }
+
+  /**
+   * The table with renamed columns applied to its indexes and foreign keys (CHANGE COLUMN updates them)
+   */
+  private applyColumnRenames(table: TableDefinition, renames: ColumnRename[]): TableDefinition {
+    if (renames.length === 0) return table
+    const renamed = new Map(renames.map(r => [r.from.toLowerCase(), r.to]))
+    const rename = (name: string) => renamed.get(String(name).toLowerCase()) ?? name
+    return {
+      ...table,
+      indexes: table.indexes.map(i => ({ ...i, columns: i.columns.map(rename) })),
+      foreignKeys: table.foreignKeys.map(fk => ({ ...fk, column: rename(fk.column) }))
+    }
+  }
+
+  /**
+   * A referenced column (user.id) changing type must change with every column referencing it, or the foreign keys
+   * can't be added back: refused, listing each referencing column and the type it should take
+   * @throws {Error} - When a referenced column changes type and a referencing column wouldn't match
+   */
+  private checkReferencedTypeChanges(current: DatabaseSchema, desired: DatabaseSchema, result: SchemaDiffResult): void {
+    const typeChanges = (result.columnsToModify as ColumnChange[]).filter(c => c.changeType === 'TYPE_CHANGE')
+    for (const change of typeChanges) {
+      const target = change.toDefinition
+      if (!target) continue
+      const expected = sqlType(target)
+      const mismatched: string[] = []
+      for (const table of desired.getTables()) {
+        for (const fk of table.foreignKeys) {
+          if (fk.referencedTable !== change.table || fk.referencedColumn !== change.column) continue
+          const referencing = table.columns.find(c => c.name === fk.column)
+          if (!referencing) continue
+          const actual = sqlType(referencing)
+          if (actual !== expected) mismatched.push(`${table.name}.${fk.column} (${actual}) should be ${expected}`)
+        }
+      }
+      if (mismatched.length > 0) {
+        const before = change.fromDefinition ? sqlType(change.fromDefinition) : '?'
+        throw new Error(
+          `Column ${change.table}.${change.column} changes type (${before} to ${expected}), but foreign keys reference it: ` +
+          `${mismatched.join(', ')}. Change them in the entities, in the same migration.`
+        )
+      }
+    }
+    void current
   }
 
   /**
@@ -171,7 +263,9 @@ export class SchemaDiffer {
   }
 
   /**
-   * Find modified columns (type, nullable, default changes)
+   * Find modified columns: the database's column and the entity's compared as canonical definitions (display widths,
+   * TEXT lengths, tinyint(1) booleans, MariaDB's JSON, defaults in MySQL's / MariaDB's forms are not changes). Each
+   * change carries both full definitions and the column's narrowing issues.
    */
   private findModifiedColumns(
     currentTable: TableDefinition,
@@ -183,35 +277,28 @@ export class SchemaDiffer {
       const currentCol = currentTable.columns.find(c => c.name === desiredCol.name)
       if (!currentCol) continue
 
-      // Type change
-      if (this.normalizeType(currentCol.type) !== this.normalizeType(desiredCol.type) ||
-          currentCol.length !== desiredCol.length) {
-        changes.push({
-          column: desiredCol.name,
-          changeType: 'TYPE_CHANGE',
-          from: `${currentCol.type}${currentCol.length ? `(${currentCol.length})` : ''}`,
-          to: `${desiredCol.type}${desiredCol.length ? `(${desiredCol.length})` : ''}`
-        })
-      }
+      const differences = compareColumns(currentCol, desiredCol)
+      if (!differences.type && !differences.nullable && !differences.default && !differences.autoIncrement) continue
 
-      // Nullable change
-      if (currentCol.nullable !== desiredCol.nullable) {
-        changes.push({
-          column: desiredCol.name,
-          changeType: 'NULLABLE_CHANGE',
-          from: currentCol.nullable,
-          to: desiredCol.nullable
-        })
+      const shared = {
+        column: desiredCol.name,
+        fromDefinition: currentCol,
+        toDefinition: desiredCol,
+        narrowing: narrowingIssues(currentTable.name, currentCol, desiredCol)
       }
-
-      // Default value change
-      if (currentCol.default !== desiredCol.default) {
-        changes.push({
-          column: desiredCol.name,
-          changeType: 'DEFAULT_CHANGE',
-          from: currentCol.default,
-          to: desiredCol.default
-        })
+      if (differences.type) {
+        // from / to in the format of before (type(length)); the summary shows the SQL types
+        const label = (c: ColumnDefinition) => `${c.type}${c.length ? `(${c.length})` : ''}`
+        changes.push({ ...shared, changeType: 'TYPE_CHANGE', from: label(currentCol), to: label(desiredCol) })
+      }
+      if (differences.nullable) {
+        changes.push({ ...shared, changeType: 'NULLABLE_CHANGE', from: currentCol.nullable, to: desiredCol.nullable })
+      }
+      if (differences.default) {
+        changes.push({ ...shared, changeType: 'DEFAULT_CHANGE', from: currentCol.default, to: desiredCol.default })
+      }
+      if (differences.autoIncrement) {
+        changes.push({ ...shared, changeType: 'AUTO_INCREMENT_CHANGE', from: currentCol.autoIncrement, to: desiredCol.autoIncrement })
       }
     }
 
@@ -219,40 +306,128 @@ export class SchemaDiffer {
   }
 
   /**
-   * Find new indexes
+   * Compares the indexes of a table
+   * An index of the database satisfies a declared one when it has the same columns (same order, names compared
+   * case-insensitively) and the same uniqueness, whatever its name: an index named after its column by an inline
+   * UNIQUE (older generators) counts as idx_<table>_<column>. Matching:
+   * 1. same name and same definition: nothing to do
+   * 2. same definition, another name: nothing to do (no rename)
+   * 3. same name, another definition: replaced (DROP + ADD in one ALTER TABLE)
+   * 4. otherwise: added
+   * The database indexes left over are removed: as "duplicate" when a kept index has the same definition (no
+   * uniqueness lost, and at least one index of each identical group always stays), else as "not_declared".
    */
-  private findNewIndexes(currentTable: TableDefinition, desiredTable: TableDefinition) {
-    const currentIndexNames = new Set(currentTable.indexes.map(i => i.name))
-    return desiredTable.indexes.filter(i => !currentIndexNames.has(i.name))
+  private diffIndexes(
+    tableName: string,
+    currentTable: TableDefinition,
+    desiredTable: TableDefinition
+  ): { toAdd: IndexToAdd[]; toRemove: IndexToRemove[] } {
+    const toAdd: IndexToAdd[] = []
+    const toRemove: IndexToRemove[] = []
+
+    const current = currentTable.indexes.filter(i => i.name != null && i.name !== '')
+    const desired = desiredTable.indexes
+    const claimed = new Set<IndexDefinition>()
+    const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+    const isDesiredName = (name: string) => desired.some(d => sameName(d.name, name))
+
+    // 1. Same name, same definition
+    const pending: IndexDefinition[] = []
+    for (const d of desired) {
+      const match = current.find(c => !claimed.has(c) && sameName(c.name, d.name) && this.indexKey(c) === this.indexKey(d))
+      if (match) claimed.add(match)
+      else pending.push(d)
+    }
+
+    // 2. Same definition under another (undeclared) name, 3. same name with another definition, 4. new
+    for (const d of pending) {
+      const equivalent = current.find(c => !claimed.has(c) && !isDesiredName(c.name) && this.indexKey(c) === this.indexKey(d))
+      if (equivalent) {
+        claimed.add(equivalent)
+        continue
+      }
+
+      const sameNamed = current.find(c => !claimed.has(c) && sameName(c.name, d.name))
+      if (sameNamed) {
+        claimed.add(sameNamed)
+        toAdd.push({ table: tableName, index: d, replaces: sameNamed })
+        toRemove.push({ table: tableName, index: sameNamed.name, definition: sameNamed, reason: 'replaced' })
+        continue
+      }
+
+      toAdd.push({ table: tableName, index: d })
+    }
+
+    // Leftovers: duplicates of a kept index, or indexes the entities don't declare
+    const keptKeys = new Set([...claimed].map(c => this.indexKey(c)))
+    for (const c of current) {
+      if (claimed.has(c)) continue
+      if (keptKeys.has(this.indexKey(c))) {
+        toRemove.push({ table: tableName, index: c.name, definition: c, reason: 'duplicate', losesUniqueness: false })
+      } else {
+        toRemove.push({ table: tableName, index: c.name, definition: c, reason: 'not_declared' })
+      }
+    }
+
+    // Uniqueness check, once the final set of unique indexes is known
+    const finalUniques = [
+      ...[...claimed].filter(c => c.unique && !toRemove.some(r => r.definition === c)),
+      ...toAdd.map(a => a.index).filter(i => i.unique)
+    ]
+    for (const removal of toRemove) {
+      if (removal.reason === 'duplicate') continue
+      removal.losesUniqueness = !!removal.definition?.unique && !this.isUniquenessKept(removal.definition, finalUniques)
+    }
+
+    return { toAdd, toRemove }
   }
 
   /**
-   * Find removed indexes
+   * Identity of an index for comparison: uniqueness + ordered column names (case-insensitive)
    */
-  private findRemovedIndexes(currentTable: TableDefinition, desiredTable: TableDefinition): string[] {
-    const desiredIndexNames = new Set(desiredTable.indexes.map(i => i.name))
-    return currentTable.indexes
-      .filter(i => i.name != null && i.name !== '') // Filter out undefined/null/empty names
-      .filter(i => !desiredIndexNames.has(i.name))
-      .map(i => i.name)
+  private indexKey(index: IndexDefinition): string {
+    return `${index.unique ? 'U' : 'I'}:${index.columns.map(c => String(c).toLowerCase()).join(',')}`
+  }
+
+  /**
+   * A unique index on columns S stays enforced when some remaining unique index covers a subset of S
+   * (unique on (a) implies unique on (a, b))
+   */
+  private isUniquenessKept(removed: IndexDefinition, remainingUniques: IndexDefinition[]): boolean {
+    const removedColumns = new Set(removed.columns.map(c => String(c).toLowerCase()))
+    return remainingUniques.some(u => u.columns.length > 0 && u.columns.every(c => removedColumns.has(String(c).toLowerCase())))
   }
 
   /**
    * Find new foreign keys
    */
-  private findNewForeignKeys(currentTable: TableDefinition, desiredTable: TableDefinition) {
-    const currentFkNames = new Set(currentTable.foreignKeys.map(fk => fk.name))
-    return desiredTable.foreignKeys.filter(fk => !currentFkNames.has(fk.name))
+  /** Identity of a foreign key: column, referenced table and column, rules (names ignored, like indexes) */
+  private foreignKeyKey(fk: ForeignKeyDefinition): string {
+    return [
+      String(fk.column).toLowerCase(),
+      String(fk.referencedTable).toLowerCase(),
+      String(fk.referencedColumn).toLowerCase(),
+      String(fk.onUpdate || 'RESTRICT').toUpperCase(),
+      String(fk.onDelete || 'RESTRICT').toUpperCase()
+    ].join('|')
   }
 
   /**
-   * Find removed foreign keys
+   * Find new foreign keys: declared ones no foreign key of the database matches by definition
+   */
+  private findNewForeignKeys(currentTable: TableDefinition, desiredTable: TableDefinition) {
+    const currentKeys = new Set(currentTable.foreignKeys.map(fk => this.foreignKeyKey(fk)))
+    return desiredTable.foreignKeys.filter(fk => !currentKeys.has(this.foreignKeyKey(fk)))
+  }
+
+  /**
+   * Find removed foreign keys: the database's foreign keys no declared one matches by definition
    */
   private findRemovedForeignKeys(currentTable: TableDefinition, desiredTable: TableDefinition): string[] {
-    const desiredFkNames = new Set(desiredTable.foreignKeys.map(fk => fk.name))
+    const desiredKeys = new Set(desiredTable.foreignKeys.map(fk => this.foreignKeyKey(fk)))
     return currentTable.foreignKeys
       .filter(fk => fk.name != null && fk.name !== '') // Filter out undefined/null/empty names
-      .filter(fk => !desiredFkNames.has(fk.name))
+      .filter(fk => !desiredKeys.has(this.foreignKeyKey(fk)))
       .map(fk => fk.name)
   }
 

@@ -238,6 +238,8 @@ export class SchemaDiffResult {
         this.foreignKeysToAdd = [];
         /** Foreign keys to be dropped */
         this.foreignKeysToRemove = [];
+        /** Foreign keys dropped around changed columns and added back (see SchemaDiff) */
+        this.foreignKeysAroundColumnChanges = [];
     }
     /**
      * Checks if there are no schema changes
@@ -262,7 +264,8 @@ export class SchemaDiffResult {
     }
     /**
      * Checks if any changes are destructive
-     * Destructive changes include table/column drops that cause data loss
+     * Destructive changes include table/column drops that cause data loss,
+     * and dropped unique indexes whose uniqueness no other index enforces, and narrowing column changes
      * When true, automatic backup should be created before migration
      * @returns {boolean} True if migration contains destructive operations
      * @example
@@ -272,7 +275,9 @@ export class SchemaDiffResult {
      */
     isDestructive() {
         return (this.tablesToDrop.length > 0 ||
-            this.columnsToRemove.length > 0);
+            this.columnsToRemove.length > 0 ||
+            this.indexesToRemove.some((i) => i.losesUniqueness === true) ||
+            this.columnsToModify.some((c) => Array.isArray(c.narrowing) && c.narrowing.length > 0));
     }
 }
 //# sourceMappingURL=DatabaseSchema.js.map

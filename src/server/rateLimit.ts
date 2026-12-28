@@ -1,4 +1,18 @@
+import { HTTP_STATUS, HttpException, TooManyRequestsException } from '@/core/errors';
+import { logger as loggerSingleton } from '@/core/logger';
+
+import { MemoryRateLimitStore, RateLimitHit, RateLimitStore } from './rateLimitStores';
+
 import { Request, Response, NextFunction } from './serverTypes';
+
+/**
+ * What a limiter does when its store fails (Redis unreachable, or slower than storeTimeoutMs)
+ * - "memory" (default): counts in memory for the outage (one warning), back to the store when it answers again.
+ *   With N API processes, the limit is per process during the outage: up to N times the limit.
+ * - "allow": lets requests through uncounted for the outage (one warning): no protection meanwhile
+ * - "block": refuses requests with 503: a store outage becomes an outage of the route
+ */
+export type RateLimitStoreErrorMode = 'memory' | 'allow' | 'block';
 
 export interface RateLimitOptions {
     windowMs: number;      // Time window in milliseconds
@@ -8,68 +22,47 @@ export interface RateLimitOptions {
     keyGenerator?: (req: Request) => string; // Custom key generator
     skip?: (req: Request) => boolean; // Skip rate limiting for certain requests
     handler?: (req: Request, res: Response) => void; // Custom handler when limit exceeded
-}
-
-interface RateLimitStore {
-    count: number;
-    resetTime: number;
+    /** Where counters are kept (default: in memory, per process). See RedisRateLimitStore. rateLimit() only. */
+    store?: RateLimitStore;
+    /** When the store fails (default "memory"). rateLimit() only. */
+    onStoreError?: RateLimitStoreErrorMode;
+    /** A store slower than this counts as failed (default 500 ms). rateLimit() only. */
+    storeTimeoutMs?: number;
+    /** During an outage, how often the store is tried again (default 5000 ms). rateLimit() only. */
+    storeRetryMs?: number;
 }
 
 /**
- * In-memory rate limiter store
- * For production with multiple servers, consider using Redis or another distributed store
+ * Default rate limit key: req.ip (set by the server from the trust proxy setting), or the socket address
+ * Proxy headers are never read here: a client could set them to escape every limit.
  */
-class RateLimitMemoryStore {
-    private store: Map<string, RateLimitStore> = new Map();
-    private cleanupInterval: NodeJS.Timeout;
+const clientKey = (req: Request): string => req.ip || req.socket?.remoteAddress || 'unknown';
 
-    constructor() {
-        // Cleanup expired entries every minute
-        this.cleanupInterval = setInterval(() => {
-            const now = Date.now();
-            for (const [key, value] of this.store.entries()) {
-                if (now > value.resetTime) {
-                    this.store.delete(key);
-                }
-            }
-        }, 60000);
-    }
+const STORE_ERROR_MODES: RateLimitStoreErrorMode[] = ['memory', 'allow', 'block'];
 
-    increment(key: string, windowMs: number): { count: number; resetTime: number } {
-        const now = Date.now();
-        const existing = this.store.get(key);
+const withTimeout = <T>(value: T | Promise<T>, ms: number): Promise<T> => {
+    if (!(value instanceof Promise)) return Promise.resolve(value);
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+        timer.unref?.();
+        value.then(
+            (v) => { clearTimeout(timer); resolve(v); },
+            (e) => { clearTimeout(timer); reject(e); }
+        );
+    });
+};
 
-        if (existing && now < existing.resetTime) {
-            // Within the current window
-            existing.count++;
-            return existing;
-        } else {
-            // New window
-            const newEntry: RateLimitStore = {
-                count: 1,
-                resetTime: now + windowMs
-            };
-            this.store.set(key, newEntry);
-            return newEntry;
-        }
-    }
-
-    reset(key: string): void {
-        this.store.delete(key);
-    }
-
-    resetAll(): void {
-        this.store.clear();
-    }
-
-    destroy(): void {
-        clearInterval(this.cleanupInterval);
-        this.store.clear();
-    }
+/**
+ * Builds the error thrown when a limit is exceeded (429 by default, or the configured statusCode)
+ */
+function limitExceeded(message: string, statusCode: number, retryAfter: number): HttpException {
+    const error = new TooManyRequestsException(message, retryAfter);
+    if (statusCode !== 429) error.status = statusCode as HttpException['status'];
+    return error;
 }
 
 /**
- * Create a rate limiting middleware
+ * Create a rate limiting middleware (fixed window)
  *
  * @param options - Rate limit configuration options
  * @returns Middleware function that enforces rate limiting
@@ -82,6 +75,9 @@ class RateLimitMemoryStore {
  *   message: 'Too many requests, please try again later.'
  * });
  *
+ * // Counters shared by every API process (Redis through the cache manager)
+ * const signIn = rateLimit({ windowMs: 15 * 60 * 1000, max: 5, store: new RedisRateLimitStore({ prefix: 'sign-in' }) });
+ *
  * app.use('/api', limiter);
  * ```
  */
@@ -91,51 +87,93 @@ export function rateLimit(options: RateLimitOptions) {
         max,
         message = 'Too many requests, please try again later.',
         statusCode = 429,
-        keyGenerator = (req: Request) => {
-            // Default: use IP address as key
-            return req.headers['x-forwarded-for'] as string ||
-                   req.headers['x-real-ip'] as string ||
-                   (req.socket?.remoteAddress || 'unknown');
-        },
+        // Default: the client address (req.ip, from the trust proxy setting), never a header the client sent
+        keyGenerator = clientKey,
         skip = () => false,
-        handler
+        handler,
+        onStoreError = 'memory',
+        storeTimeoutMs = 500,
+        storeRetryMs = 5000
     } = options;
 
-    const store = new RateLimitMemoryStore();
+    if (!STORE_ERROR_MODES.includes(onStoreError)) {
+        throw new Error(`rateLimit: invalid onStoreError ${JSON.stringify(onStoreError)} ("memory", "allow" or "block")`);
+    }
 
-    const middleware = (req: Request, res: Response, next: NextFunction) => {
+    const store: RateLimitStore = options.store ?? new MemoryRateLimitStore();
+    const usesMemoryOnly = store instanceof MemoryRateLimitStore;
+
+    // Outage state: while the store fails, it's only tried again every storeRetryMs
+    let outage = false;
+    let retryAt = 0;
+    let fallback: MemoryRateLimitStore | null = null;
+
+    const count = async (key: string): Promise<RateLimitHit | null> => {
+        if (usesMemoryOnly) return store.increment(key, windowMs) as RateLimitHit;
+
+        if (!outage || Date.now() >= retryAt) {
+            try {
+                const result = await withTimeout(store.increment(key, windowMs), storeTimeoutMs);
+                if (outage) {
+                    outage = false;
+                    fallback?.destroy();
+                    fallback = null;
+                    loggerSingleton.info('Rate limit: store is back, counting in it again');
+                }
+                return result;
+            } catch (error) {
+                retryAt = Date.now() + storeRetryMs;
+                if (!outage) {
+                    outage = true;
+                    const reason = error instanceof Error ? error.message : String(error);
+                    const consequence = onStoreError === 'memory'
+                        ? 'counting in-memory (per process) until it answers again'
+                        : onStoreError === 'allow'
+                            ? 'requests go through uncounted until it answers again'
+                            : 'requests are refused (503) until it answers again';
+                    loggerSingleton.warn(`Rate limit: store failed (${reason}), ${consequence}`);
+                }
+            }
+        }
+
+        if (onStoreError === 'allow') return null;
+        if (onStoreError === 'block') {
+            throw new HttpException('Service temporarily unavailable', HTTP_STATUS.SERVICE_UNAVAILABLE);
+        }
+        fallback ??= new MemoryRateLimitStore();
+        return fallback.increment(key, windowMs);
+    };
+
+    const middleware = async (req: Request, res: Response, next: NextFunction) => {
         // Skip if skip function returns true
         if (skip(req)) {
             return next();
         }
 
         const key = keyGenerator(req);
-        const { count, resetTime } = store.increment(key, windowMs);
+        const hit = await count(key);
+        if (hit === null) return next();
+        const { count: hits, resetTime } = hit;
 
         // Set rate limit headers
-        const remaining = Math.max(0, max - count);
+        const remaining = Math.max(0, max - hits);
         const resetTimeSeconds = Math.ceil(resetTime / 1000);
 
         res.setHeader('X-RateLimit-Limit', max.toString());
         res.setHeader('X-RateLimit-Remaining', remaining.toString());
         res.setHeader('X-RateLimit-Reset', resetTimeSeconds.toString());
 
-        if (count > max) {
+        if (hits > max) {
             // Limit exceeded
-            res.setHeader('Retry-After', Math.ceil((resetTime - Date.now()) / 1000).toString());
+            const retryAfter = Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
+            res.setHeader('Retry-After', retryAfter.toString());
 
             if (handler) {
                 // Custom handler
                 return handler(req, res);
-            } else {
-                // Default handler
-                res.status(statusCode).json({
-                    status: statusCode,
-                    message: message,
-                    retryAfter: Math.ceil((resetTime - Date.now()) / 1000)
-                });
-                return;
             }
+            // Default handler: throw, so the route never runs (the error handler answers with retryAfter)
+            throw limitExceeded(message, statusCode, retryAfter);
         }
 
         next();
@@ -143,8 +181,14 @@ export function rateLimit(options: RateLimitOptions) {
 
     // Attach store to middleware for testing/debugging
     (middleware as any).store = store;
-    (middleware as any).resetKey = (key: string) => store.reset(key);
-    (middleware as any).resetAll = () => store.resetAll();
+    (middleware as any).resetKey = async (key: string) => {
+        fallback?.reset(key);
+        await store.reset(key);
+    };
+    (middleware as any).resetAll = async () => {
+        fallback?.resetAll();
+        await store.resetAll();
+    };
 
     return middleware;
 }
@@ -159,11 +203,7 @@ export function rateLimitSliding(options: RateLimitOptions) {
         max,
         message = 'Too many requests, please try again later.',
         statusCode = 429,
-        keyGenerator = (req: Request) => {
-            return req.headers['x-forwarded-for'] as string ||
-                   req.headers['x-real-ip'] as string ||
-                   (req.socket?.remoteAddress || 'unknown');
-        },
+        keyGenerator = clientKey,
         skip = () => false,
         handler
     } = options;
@@ -208,12 +248,8 @@ export function rateLimitSliding(options: RateLimitOptions) {
             if (handler) {
                 return handler(req, res);
             } else {
-                res.status(statusCode).json({
-                    status: statusCode,
-                    message: message,
-                    retryAfter: retryAfter
-                });
-                return;
+                // Default handler: throw, so the route never runs (the error handler answers with retryAfter)
+                throw limitExceeded(message, statusCode, retryAfter);
             }
         }
 
@@ -234,6 +270,8 @@ export function rateLimitSliding(options: RateLimitOptions) {
             }
         }
     }, windowMs);
+    // Doesn't keep a script's process alive (F14)
+    cleanupInterval.unref?.();
 
     // Attach utilities
     (middleware as any).store = store;

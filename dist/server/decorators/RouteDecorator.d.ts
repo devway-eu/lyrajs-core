@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { HttpMethod, Middleware } from '../serverTypes.js';
+import { HttpMethod, Middleware, RouteUploadOptions } from '../serverTypes.js';
 /** Parser type for request body parsing */
 export type ParserType = 'json' | 'xml' | 'urlencoded' | 'raw';
 /** Route metadata stored for each route method */
@@ -10,6 +10,8 @@ export interface RouteMetadata {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 /** Route decorator options for class-level routing */
 export interface ClassRouteOptions {
@@ -23,6 +25,8 @@ export interface MethodRouteOptions {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 /** Combined route options type */
 export type RouteOptions = ClassRouteOptions | MethodRouteOptions;
@@ -39,6 +43,8 @@ export interface HttpMethodOptions {
     middlewares?: Middleware[];
     resolve?: Record<string, any>;
     parserType?: ParserType;
+    /** Multipart upload limits / storage (see MultipartUploadOptions), or a function of the request answering them */
+    upload?: RouteUploadOptions;
 }
 /**
  * GET method decorator

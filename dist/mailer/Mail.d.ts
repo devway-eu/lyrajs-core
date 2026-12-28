@@ -4,31 +4,68 @@ export interface Attachment {
     content?: Buffer;
     contentType?: string;
 }
-/**
- * Mail class
- * Represents an email message with sender, recipient, subject, and HTML content
- * Automatically sets the sender from mailer.sender configuration
- */
+/** An address: "a@example.com", '"Name" <a@example.com>' or { name, address } */
+export type MailAddress = string | {
+    name: string;
+    address: string;
+};
+/** A List-* header value: a URL / address, or { url, comment } (see nodemailer's "list" option) */
+export type MailListValue = string | {
+    url: string;
+    comment?: string;
+} | (string | {
+    url: string;
+    comment?: string;
+})[];
+/** Options of new Mail(), passed to nodemailer */
+export interface MailOptions {
+    /** Sender (default: mailer.sender in config/mailer.yaml) */
+    from?: MailAddress;
+    replyTo?: MailAddress | MailAddress[];
+    cc?: MailAddress | MailAddress[];
+    bcc?: MailAddress | MailAddress[];
+    /** Plain-text part, next to the HTML one */
+    text?: string;
+    /** Extra headers; names must be RFC 5322 tokens */
+    headers?: Record<string, string>;
+    /**
+     * List-* headers, e.g. { unsubscribe: { url, comment } } gives List-Unsubscribe. For one-click unsubscribe
+     * (RFC 8058) add headers: { "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" }
+     */
+    list?: Record<string, MailListValue>;
+    priority?: "high" | "normal" | "low";
+}
 export declare class Mail {
-    from: string;
-    to: string;
+    from: MailAddress;
+    to: string | string[];
     subject: string;
     html: string;
     attachments: Attachment[];
+    replyTo?: MailAddress | MailAddress[];
+    cc?: MailAddress | MailAddress[];
+    bcc?: MailAddress | MailAddress[];
+    text?: string;
+    headers: Record<string, string>;
+    list?: Record<string, MailListValue>;
+    priority?: "high" | "normal" | "low";
     /**
-     * Creates a new Mail instance
-     * Sender address is automatically loaded from configuration
-     * @param {string} to - Recipient email address
-     * @param {string} subject - Email subject line
-     * @param {string} html - Email body in HTML format
-     * @param attachments - Email attached files
+     * @param {string | string[]} to - Recipient(s)
+     * @param {string} subject - Subject
+     * @param {string} html - HTML body
+     * @param {Attachment[]} [attachments] - Attachments
+     * @param {MailOptions} [options] - from, replyTo, cc, bcc, text, headers, list, priority
      * @example
-     * const mail = new Mail(
-     *   'user@example.com',
-     *   'Welcome to LyraJS',
-     *   '<h1>Hello!</h1><p>Welcome aboard.</p>'
-     * )
+     * new Mail(user.email, "Your digest", html, [], {
+     *   text,
+     *   list: { unsubscribe: { url: unsubscribeUrl, comment: "Unsubscribe" } },
+     *   headers: { "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" }
+     * })
      */
-    constructor(to: string, subject: string, html: string, attachments: Attachment[]);
+    constructor(to: string | string[], subject: string, html: string, attachments?: Attachment[], options?: MailOptions);
     addAttachment(attachment: Attachment): this;
+    /**
+     * The nodemailer message: header values on one line, header names checked
+     * @throws {Error} - A header name that isn't a token
+     */
+    toMessage(): Record<string, unknown>;
 }

@@ -28,10 +28,20 @@ export interface Request extends IncomingMessage {
     params: RouteParams;
     query: ParsedQuery;
     body: any;
+    /** The body's bytes as received (JSON, text, XML, urlencoded bodies; not multipart), e.g. to check a signature */
+    rawBody?: Buffer;
     cookies: {
         [key: string]: string;
     };
+    /** Client address: the socket's, or the one the trusted proxies forwarded (settings `trust proxy`, `client ip header`) */
+    ip?: string;
     user?: typeof User | Partial<typeof User> | null;
+    /** The verified token's claims (e.g. claims.sessionId), set with req.user by authentication */
+    auth?: {
+        claims: {
+            [key: string]: any;
+        };
+    };
     multipartData: ParsedMultipartData;
     _server?: any;
 }
@@ -92,6 +102,17 @@ export interface Response extends ServerResponse {
      */
     redirect(statusCode: number, url: string): void;
     /**
+     * Sends a stream and resolves when the response finished (Cache-Control: private, no-cache unless maxAge /
+     * public are given). A stream error after the headers destroys the connection.
+     */
+    stream(readable: import('node:stream').Readable, options?: import('./fileResponse.js').StreamOptions): Promise<void>;
+    /**
+     * Sends a file and resolves when the response finished: type from the extension, Content-Length, Last-Modified,
+     * single byte ranges (206 / 416, If-Range), If-Modified-Since (304), private caching by default. With `root`, a
+     * path outside it is refused (403); a missing file is a 404.
+     */
+    sendFile(filePath: string, options?: import('./fileResponse.js').SendFileOptions): Promise<void>;
+    /**
      * Set cookie
      * @param {string} name - Cookie name
      * @param {string} value - Cookie value
@@ -140,6 +161,7 @@ interface Route {
     paramNames: string[];
     handlers: RouteHandler[];
     parserType?: 'json' | 'xml' | 'urlencoded' | 'raw';
+    upload?: RouteUploadOptions;
 }
 /** Routes registry organized by HTTP method and path */
 export type Routes = Record<HttpMethod, Record<string, Route>>;
@@ -148,13 +170,69 @@ export interface MatchedRoute {
     handlers: RouteHandler[];
     params: RouteParams;
     parserType?: 'json' | 'xml' | 'urlencoded' | 'raw';
+    upload?: RouteUploadOptions;
+}
+/**
+ * Multipart upload limits and storage. Sizes: bytes or strings ("20mb"); null: no limit.
+ * Defaults: settings "upload max size" (50mb), "upload max file size" (20mb), "upload max files" (20).
+ */
+export interface MultipartUploadOptions {
+    /** The whole multipart request */
+    maxSize?: number | string | null;
+    /** Each file */
+    maxFileSize?: number | string | null;
+    /** Number of files */
+    maxFiles?: number | null;
+    /** Number of non-file fields (default 1000) */
+    maxFields?: number | null;
+    /** Each non-file field's value (default 1mb) */
+    maxFieldSize?: number | string | null;
+    /**
+     * "memory" (default): files[].data is a Buffer. "disk": files[].path is a temporary file (setting "upload dir",
+     * default the OS temp folder), removed when the response finishes or the request fails / is aborted
+     */
+    storage?: 'memory' | 'disk';
+}
+/**
+ * A route's upload option: limits, or a function of the request answering them, run after authentication and before
+ * anything is read (e.g. the signed-in user's plan). It may throw an HttpException to refuse before reading.
+ */
+export type RouteUploadOptions = MultipartUploadOptions | ((req: Request) => MultipartUploadOptions | Promise<MultipartUploadOptions>);
+/** Options of app.get / post / put / delete / patch / options (before the handlers) */
+export interface AppRouteOptions {
+    upload?: RouteUploadOptions;
+    parserType?: 'json' | 'xml' | 'urlencoded' | 'raw';
 }
 /** CORS middleware configuration */
 export interface CorsOptions {
-    origin?: string;
-    methods?: string;
-    headers?: string;
+    /**
+     * Allowed origins: "*" (default, any origin), one origin, a list, or a function answering true (allowed), false
+     * (not allowed) or the origin to send. A matching request origin is reflected, with Vary: Origin; no match: no
+     * Access-Control-Allow-Origin at all.
+     */
+    origin?: string | string[] | ((origin: string | undefined, req: Request) => boolean | string);
+    /** Access-Control-Allow-Methods (default: GET, POST, PUT, DELETE, PATCH) */
+    methods?: string | string[];
+    /** Access-Control-Allow-Headers (default: Content-Type, Authorization) */
+    headers?: string | string[];
+    /** Access-Control-Allow-Credentials (cookies): needs explicit origins, refused with "*" */
     credentials?: boolean;
+    /** Access-Control-Max-Age, in seconds: how long a browser keeps a preflight answer */
+    maxAge?: number;
+    /** Access-Control-Expose-Headers: response headers browser code may read (e.g. Retry-After, X-RateLimit-*) */
+    exposedHeaders?: string | string[];
+}
+/** Where app.use() places a global middleware (one of before, after, first), and its name */
+export interface UseOptions {
+    /** Name, to place other middlewares around it or remove it (getMiddlewareNames, removeMiddleware) */
+    name?: string;
+    /** Placed right before the middleware of that name (built-ins: optionsHandler, logger, httpRequestMiddleware,
+     *  accessMiddleware, multipartMiddleware) */
+    before?: string;
+    /** Placed right after the middleware of that name */
+    after?: string;
+    /** Placed first, before every other global middleware */
+    first?: boolean;
 }
 /** Router interface for modular routing */
 export interface IRouter {
@@ -175,5 +253,7 @@ export interface RouterRoute {
 export interface MiddlewareRoute {
     path: string;
     middleware: Middleware;
+    /** Name (built-ins and middlewares given one with app.use(mw, { name })) */
+    name?: string;
 }
 export {};

@@ -1,6 +1,6 @@
 {
   "name": "@lyra-js/core",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
@@ -19,8 +19,8 @@
   },
   "scripts": {
     "build": "tsc && tsc-alias",
-    "test": "tsx --test --experimental-test-coverage tests/**/*.test.ts",
-    "test:watch": "tsx --test --watch tests/**/*.test.ts",
+    "test": "tsx --tsconfig tsconfig.test.json --test --experimental-test-coverage tests/**/*.test.ts",
+    "test:watch": "tsx --tsconfig tsconfig.test.json --test --watch tests/**/*.test.ts",
     "prepublishOnly": "npm run build"
   },
   "description": "A lightweight TypeScript framework for building APIs with ORM, CLI tools, and authentication",

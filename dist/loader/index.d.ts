@@ -1,11 +1,4 @@
 export { Lyra } from "./configLoader.js";
-/**
- * Asynchronously retrieves the AppFixtures module
- * Triggers lazy loading if not already loaded
- * @returns {Promise<any>} - AppFixtures module or undefined
- * @example
- * const fixtures = await getAppFixtures()
- */
 export declare const getAppFixtures: () => Promise<any>;
 /**
  * Asynchronously retrieves the User entity module

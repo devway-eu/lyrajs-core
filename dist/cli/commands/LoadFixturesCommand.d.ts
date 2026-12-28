@@ -4,32 +4,39 @@ import "reflect-metadata";
  * Loads fixture data into the database
  * Empties all tables before loading fixtures to ensure clean state
  */
-export declare class LoadFixturesCommand<T extends object> {
+export declare class LoadFixturesCommand {
     /**
-     * Executes the load fixtures command
-     * Truncates all entity tables and loads fixture data
+     * Executes the load fixtures command: run(), then closes the database pool and Redis and exits (0, or 1 with the
+     * error printed)
      * @returns {Promise<void>}
      */
     execute(): Promise<void>;
     /**
-     * Empties all entity tables in the database
-     * Disables foreign key checks, truncates tables, then re-enables checks
+     * Empties the entity tables, then loads the fixtures in dependency order, with the app's services, repositories
+     * and built-ins injected (the app's "di discovery" rule: config/parameters.yaml di_discovery, default "legacy")
+     * @returns {Promise<void>}
+     * @throws {Error} - A failing truncate or fixture, a dependency cycle or a missing dependency
+     */
+    run(): Promise<void>;
+    /**
+     * Empties all entity tables. FOREIGN_KEY_CHECKS is a session variable: it and the truncates run on one connection
+     * (on the pool they could land on different ones), and it is switched back on whatever happens
      * @returns {Promise<void>}
      */
     private emptyDatabase;
     /**
-     * Retrieves all entity instances from the entity folder
-     * @returns {Promise<Entity<T>[]>} - Array of entity instances
+     * The entity classes of src/entity (each file exports a class named after it)
+     * @returns {Promise<Function[]>}
      */
-    private getEntities;
+    private getEntityClasses;
     /**
      * Retrieves all fixture instances from the fixtures folder
      * @returns {Promise<any[]>} - Array of fixture instances
      */
     private getFixtures;
     /**
-     * Initializes the DI Container with all dependencies
-     * Automatically detects and registers common third-party libraries
+     * The app's container: services and repositories discovered with the app's rule, the built-ins (logger, mailer,
+     * fileManager, multipartParser), and bcrypt / jsonwebtoken when installed
      * @returns {Promise<DIContainer>}
      */
     private initializeDIContainer;
@@ -39,41 +46,6 @@ export declare class LoadFixturesCommand<T extends object> {
      * @returns {Promise<void>}
      */
     private registerThirdPartyLibraries;
-    /**
-     * Loads and registers all services and repositories from the project
-     * @param {DIContainer} diContainer - DI container instance
-     * @returns {Promise<void>}
-     */
-    private loadServicesAndRepositories;
-    /**
-     * Auto-discover and register services or repositories from a directory
-     * @param {DIContainer} diContainer - DI container instance
-     * @param {string} dirPath - Directory path to scan
-     * @param {'service' | 'repository'} expectedType - Type of injectable
-     * @returns {Promise<void>}
-     */
-    private autoDiscoverInjectables;
-    /**
-     * Inject services and repositories into a fixture instance
-     * @param {any} fixture - Fixture instance
-     * @param {DIContainer} diContainer - DI Container instance
-     * @returns {void}
-     */
-    private injectDependencies;
-    /**
-     * Get all files recursively from a directory
-     * @param {string} dirPath - Directory path
-     * @param {string[]} extensions - File extensions to include
-     * @returns {string[]} - Array of file paths
-     */
-    private getAllFiles;
-    /**
-     * Check if a class extends a specific base class
-     * @param {any} ClassType - Class to check
-     * @param {any} BaseClass - Base class to check against
-     * @returns {boolean} - True if ClassType extends BaseClass
-     */
-    private extendsClass;
     /**
      * Orders fixtures based on their dependencies property
      * Uses topological sort to ensure dependencies are loaded first

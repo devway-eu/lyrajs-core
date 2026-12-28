@@ -1,5 +1,6 @@
 import "reflect-metadata"
 
+import { logger } from "@/core/logger"
 import { Entity } from "@/core/orm/Entity"
 import { StdObject } from "@/core/types"
 
@@ -8,7 +9,33 @@ import { StdObject } from "@/core/types"
  * Formats entity data according to database column type metadata
  * Converts values to appropriate JavaScript types based on SQL column types
  */
+const warnedColumns = new Set<string>()
+
 export class DataFormatter {
+  /**
+   * A string holding a JSON object or array, given to a JSON column, is almost always an object encoded by hand:
+   * it is stored as a JSON string (encoded twice, not queryable with JSON_EXTRACT). Warns once per column.
+   * @private
+   */
+  private static warnIfEncoded(entity: Entity<StdObject> | StdObject, property: string, value: string): void {
+    const trimmed = value.trim()
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed === null || typeof parsed !== "object") return
+    } catch {
+      return
+    }
+    const table = Reflect.getMetadata("entity:table", entity.constructor) || entity.constructor.name || "entity"
+    const key = `${table}.${property}`
+    if (warnedColumns.has(key)) return
+    warnedColumns.add(key)
+    logger.warn(
+      `JSON column ${key} was given a string holding JSON: stored as a JSON string (double encoding). ` +
+        "Pass the object itself, save() encodes it."
+    )
+  }
+
   /**
    * Formats entity data based on column metadata
    * Converts database values to appropriate JavaScript types (Date, number, string, etc.)
@@ -21,10 +48,18 @@ export class DataFormatter {
    * // Date strings become Date objects, numeric strings become numbers, etc.
    * // Non-decorated properties (like Category.posts) are excluded
    */
-  static getFormattedEntityData(entity: Entity<StdObject> | StdObject): StdObject {
+  /**
+   * Formats an entity's values for the database, from its @Column metadata
+   * @param entity - Entity instance or plain object
+   * @param EntityClass - Entity class to read the metadata from (default: the value's own class). A repository passes
+   *   its entity class, so a plain object (`save({ ... })`) is formatted like an instance.
+   */
+  static getFormattedEntityData(
+    entity: Entity<StdObject> | StdObject,
+    EntityClass: new (data?: StdObject) => StdObject = entity.constructor as new (data?: StdObject) => StdObject
+  ): StdObject {
     // Note: Column decorator stores metadata on the prototype, not the instance
-    const columns = Reflect.getMetadata("entity:columns", entity.constructor.prototype)
-    const EntityClass = entity.constructor as new (data?: StdObject) => StdObject
+    const columns = Reflect.getMetadata("entity:columns", EntityClass.prototype)
     const formattedEntity = new EntityClass()
 
     for (const [property, value] of Object.entries(entity)) {
@@ -71,6 +106,7 @@ export class DataFormatter {
           ;(formattedEntity as StdObject)[property] = value !== null && value !== undefined ? String(value) : null
           break
         case "json":
+          if (typeof value === "string") DataFormatter.warnIfEncoded(entity, property, value)
           ;(formattedEntity as StdObject)[property] = value !== null && value !== undefined ? JSON.stringify(value) : null
           break
         default:

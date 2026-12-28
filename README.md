@@ -59,6 +59,71 @@ The core package is published to npm and installed as a dependency in LyraJS pro
 ### 5. ORM System
 - **Entity Management** - Decorator-based entity definitions with `@Table()` and `@Column()`
 - **Repository Pattern** - Enhanced base `Repository<T>` class with DI support
+- **Pagination, ordering and counting** - `findAll` / `findBy` take `{ page, perPage, order_by, order }`;
+  `count(criteria?)` counts rows
+
+```typescript
+// Page 2 of the active users, newest first (order_by must be an entity column)
+const users = await userRepository.findBy(
+  { is_active: true },
+  { page: 2, perPage: 20, order_by: "created_at", order: "desc" }
+)
+const total = await userRepository.count({ is_active: true })
+```
+
+- **Saving** - `save(entity)` inserts (no `id`) or updates (with an `id`); a plain object works too, and an update
+  writes only the properties it has
+
+> **Never save a request body directly** (`save(req.body)`, `save({ ...data, updated_at })`): every column it carries
+> is written, so a client could set `role`, `is_verified`, another `id`... Copy the fields the client may change:
+>
+> ```typescript
+> const { firstname, lastname } = this.req.body.data ?? {}
+> await this.userRepository.save({ id: user.id, firstname, lastname, updated_at: new Date() })
+> ```
+
+- **Query operators in criteria** - `findBy`, `findOneBy` and `count` take operators (`$eq`, `$ne`, `$gt`, `$gte`,
+  `$lt`, `$lte`, `$like`, `$notLike`, `$in`, `$nin`) and `$or` / `$and` groups (type `Criteria<T>`)
+
+```typescript
+const books = await bookRepository.findBy({
+  deleted_at: { $eq: null },                  // IS NULL (explicit)
+  id: { $in: ids },                           // IN (...); $in: [] matches nothing
+  score: { $gte: 1, $lt: 10 },                // several operators: AND
+  $or: [{ owner: userId }, { visibility: "public" }]
+})
+```
+
+> **A plain `null` or `undefined` value matches nothing (`1 = 0`), it is not `IS NULL`.** The framework can't tell a
+> written `null` from a variable that is missing at runtime: if it meant `IS NULL`,
+> `findOneBy({ identifier: decoded.sessionId })` with no `sessionId` in the token would match every row whose
+> `identifier` is NULL, an authentication bypass hidden in normal-looking code. A missing value never widens a query.
+> Ask for NULL explicitly: `{ col: { $eq: null } }` (`IS NULL`), `{ col: { $ne: null } }` (`IS NOT NULL`). Any other
+> operator given `null`, and any operator given `undefined`, also matches nothing. Unknown operators, plain objects or
+> arrays as values, and operators mixed with plain keys are refused with an error.
+
+- **QueryBuilder results** - `fetch<T>()` answers the rows (`T[]`, mapped to the entity given to the constructor),
+  `fetchOne<T>()` the first row or `null`, after the builder methods or `raw()`. `execute()` still answers mysql2's
+  `[rows, fields]` pair.
+
+```typescript
+const rows = await new QueryBuilder().raw("SELECT id, title FROM book WHERE id IN (?)", [ids]).fetch<BookRow>()
+```
+
+- **JSON columns** - Type them with `Json<T>`; pass the value itself, `save()` encodes it
+
+```typescript
+@Column({ type: "json", nullable: true })
+settings: Json<{ format: "pdf" | "epub" }> | null = null
+```
+
+> Repositories (and a `QueryBuilder` given an entity) answer JSON columns decoded, on any MySQL-compatible server. The
+> entity says which columns are JSON (`type: "json"`); the driver's field packet says whether the server sent a native
+> JSON column (MySQL), already decoded: its value is left alone, a JSON string included (`"123"` stays a string).
+> Any other column type (MariaDB stores JSON as text) is parsed; a string that isn't valid JSON is kept, with one
+> warning per column. Raw queries and builders without an entity are not decoded: type them with `fetch<T>()`. A
+> string holding a JSON object given to a JSON column is stored as a JSON string (double encoding, warned once per
+> column): pass the object.
 - **Query Builder** - Improved query builder with additional methods and better type safety
 - **Database Abstraction** - Connection management and query execution for MySQL/MariaDB
 

@@ -1,4 +1,5 @@
 import { db } from "../orm/Database.js";
+import { hydrateEntity } from "../orm/Hydrator.js";
 /**
  * QueryBuilder class
  * Fluent query builder for constructing SQL queries programmatically
@@ -66,21 +67,15 @@ export class QueryBuilder {
             return this;
         };
         this.where = (column, test, value) => {
-            const safeColumn = this.sanitizeIdentifier(column);
-            this.sql += `WHERE ${safeColumn} ${test} ? `;
-            this.params.push(value);
+            this.sql += `WHERE ${this.buildCondition(column, test, value)} `;
             return this;
         };
         this.andWhere = (column, test, value) => {
-            const safeColumn = this.sanitizeIdentifier(column);
-            this.sql += `AND ${safeColumn} ${test} ? `;
-            this.params.push(value);
+            this.sql += `AND ${this.buildCondition(column, test, value)} `;
             return this;
         };
         this.orWhere = (column, test, value) => {
-            const safeColumn = this.sanitizeIdentifier(column);
-            this.sql += `OR ${safeColumn} ${test} ? `;
-            this.params.push(value);
+            this.sql += `OR ${this.buildCondition(column, test, value)} `;
             return this;
         };
         this.orderBy = (column, direction = "ASC") => {
@@ -103,17 +98,46 @@ export class QueryBuilder {
                 params: this.params
             };
         };
+        /**
+         * Runs the query and answers mysql2's `[rows, fields]` pair (unchanged, for `const [rows] = await ...execute()`)
+         * With an entity class given to the constructor, the rows inside the pair are mapped to instances.
+         * To get the rows themselves, use fetch() / fetchOne().
+         * The rows are typed `unknown` unless given: `execute<BookRow[]>()`, or use `fetch<T>()`
+         * @template R - Type of the first element (rows, or the write result for INSERT / UPDATE / DELETE)
+         * @returns {Promise<[R, FieldPacket[]]>} - mysql2 result pair
+         */
         this.execute = async () => {
             const data = await db.query(this.sql, this.params);
-            if (data && this.entity && Array.isArray(data)) {
-                const entityClass = this.entity;
-                return data.map((item) => {
-                    if (typeof entityClass === "function")
-                        return new entityClass(item);
-                    return item;
-                });
+            if (Array.isArray(data) && Array.isArray(data[0]) && typeof this.entity === "function") {
+                return [this.mapRows(data[0], data[1]), data[1]];
             }
             return data;
+        };
+        /**
+         * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any)
+         * Works after the builder methods and after raw(). Answers [] for a query that returns no rows (a write).
+         * @template R - Row type
+         * @returns {Promise<R[]>} - The rows
+         * @example
+         * const books = await new QueryBuilder().raw("SELECT * FROM book WHERE id IN (?)", [ids]).fetch<BookRow>()
+         * const users = await new QueryBuilder(User).selectFrom("user").where("role", "=", "ROLE_ADMIN").fetch<User>()
+         */
+        this.fetch = async () => {
+            const [rows, fields] = (await db.query(this.sql, this.params));
+            if (!Array.isArray(rows))
+                return [];
+            return (typeof this.entity === "function" ? this.mapRows(rows, fields) : rows);
+        };
+        /**
+         * Runs the query and answers its first row, or null (mapped to the entity class, if any)
+         * @template R - Row type
+         * @returns {Promise<R | null>} - First row or null
+         * @example
+         * const book = await new QueryBuilder().selectFrom("book").where("isbn", "=", isbn).fetchOne<BookRow>()
+         */
+        this.fetchOne = async () => {
+            const rows = await this.fetch();
+            return rows.length > 0 ? rows[0] : null;
         };
         this.entity = entity;
         return this;
@@ -153,6 +177,37 @@ export class QueryBuilder {
         const safeLeft = this.sanitizeIdentifier(left);
         const safeRight = this.sanitizeIdentifier(right);
         return `${safeLeft} ${operator} ${safeRight}`;
+    }
+    /**
+     * Builds one condition for where / andWhere / orWhere
+     * - IN / NOT IN: `col IN (?)` with the list as one parameter (an empty list: `1 = 0` / `1 = 1`)
+     * - IS NULL / IS NOT NULL: no parameter
+     * - otherwise: `col <test> ?`
+     * @private
+     */
+    buildCondition(column, test, value) {
+        const safeColumn = this.sanitizeIdentifier(column);
+        if (test === "IS NULL" || test === "IS NOT NULL") {
+            return `${safeColumn} ${test}`;
+        }
+        if (test === "IN" || test === "NOT IN") {
+            const list = Array.isArray(value) ? value : [value];
+            if (list.length === 0)
+                return test === "IN" ? "1 = 0" : "1 = 1";
+            this.params.push(list);
+            return `${safeColumn} ${test} (?)`;
+        }
+        this.params.push(value);
+        return `${safeColumn} ${test} ?`;
+    }
+    /**
+     * Maps raw rows to instances of the entity class (default property values, then the row's values; JSON columns
+     * answered as strings are parsed, see hydrateEntity)
+     * @private
+     */
+    mapRows(rows, fields) {
+        const EntityClass = this.entity;
+        return rows.map((row) => hydrateEntity(EntityClass, row, fields));
     }
 }
 //# sourceMappingURL=QueryBuilder.js.map

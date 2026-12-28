@@ -3,6 +3,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import * as process from "node:process"
 import { resolve } from "path"
+import { createHash } from "node:crypto"
 
 import { Entity } from "@/core/orm/Entity"
 import { ColumnType } from "@/core/orm/types"
@@ -18,6 +19,46 @@ import {
  * EntitySchemaBuilder
  * Reads entity classes and builds a DatabaseSchema from their metadata
  */
+/** MySQL / MariaDB identifier limit */
+const MAX_IDENTIFIER_LENGTH = 64
+
+/**
+ * Index name: idx_<table>_<col1>_<col2>..., shortened with a stable hash past 64 characters
+ */
+export function indexName(tableName: string, columns: string[]): string {
+  const name = `idx_${tableName}_${columns.join("_")}`
+  if (name.length <= MAX_IDENTIFIER_LENGTH) return name
+  const hash = createHash("sha1").update(name).digest("hex").slice(0, 8)
+  return `${name.slice(0, MAX_IDENTIFIER_LENGTH - 9)}_${hash}`
+}
+
+const INTEGER_KEY_TYPES = new Set(["tinyint", "smallint", "mediumint", "int", "integer", "bigint"])
+
+/**
+ * AUTO_INCREMENT for a column, from its primary key strategy (@Column({ generated })), checked
+ * @throws {Error} - generated on a non-key column, "uuid" on a column that can't hold one, "increment" on a non-integer
+ */
+function primaryKeyAutoIncrement(entityName: string, col: ColumnType): boolean {
+  const type = String(col.type).toLowerCase()
+  const where = `Entity ${entityName}.${col.name}`
+  if (col.generated !== undefined && !col.pk) {
+    throw new Error(`${where}: "generated" is only for the primary key`)
+  }
+  if (!col.pk) return false
+  if (col.generated === "uuid") {
+    const size = Number(col.size)
+    if ((type !== "char" && type !== "varchar") || !(size >= 36)) {
+      throw new Error(`${where}: generated "uuid" needs a char / varchar column of at least 36 characters (size: 36)`)
+    }
+    return false
+  }
+  if (col.generated === "increment" && !INTEGER_KEY_TYPES.has(type)) {
+    throw new Error(`${where}: generated "increment" (AUTO_INCREMENT) needs an integer column`)
+  }
+  if (col.generated === false) return false
+  return INTEGER_KEY_TYPES.has(type)
+}
+
 export class EntitySchemaBuilder<T extends object> {
   /**
    * Build a DatabaseSchema from all entities in src/entity folder
@@ -68,7 +109,7 @@ export class EntitySchemaBuilder<T extends object> {
         default: col.default,
         primary: col.pk ?? false,
         unique: col.unique ?? false,
-        autoIncrement: col.pk ?? false, // Assume PKs are auto-increment
+        autoIncrement: primaryKeyAutoIncrement(constructor.name, col),
         comment: undefined,
         enumValues: col.enumValues  // Include enum values for ENUM columns
       }))
@@ -81,12 +122,15 @@ export class EntitySchemaBuilder<T extends object> {
     uniqueColumns.forEach((col: ColumnType) => {
       if (!col.name) return
       indexes.push({
-        name: `idx_${tableName}_${col.name}`,
+        name: indexName(tableName, [col.name]),
         columns: [col.name],
         unique: true,
         type: 'BTREE'
       })
     })
+
+    // Composite indexes declared on @Table({ unique, indexes })
+    indexes.push(...this.declaredIndexes(constructor, tableName, columnDefs, indexes))
 
     // Add indexes for foreign keys
     const fks = columns.filter((col: ColumnType) => col.fk === true)
@@ -126,6 +170,49 @@ export class EntitySchemaBuilder<T extends object> {
       indexes,
       foreignKeys
     }
+  }
+
+  /**
+   * Indexes declared on @Table({ unique, indexes }), checked against the entity's columns
+   * @throws {Error} - On an unknown column, an empty list, a column listed twice, the same columns or name twice
+   * @private
+   */
+  private declaredIndexes(
+    constructor: Function,
+    tableName: string,
+    columns: ColumnDefinition[],
+    existing: IndexDefinition[]
+  ): IndexDefinition[] {
+    const declared: { declaration: string[] | { name?: string; columns: string[] }; unique: boolean }[] =
+      Reflect.getMetadata("entity:indexes", constructor) || []
+    const entityName = constructor.name
+    const columnNames = new Set(columns.map((c) => c.name))
+    const result: IndexDefinition[] = []
+    const key = (index: { columns: string[]; unique: boolean }) => `${index.unique ? "U" : "I"}:${index.columns.join(",")}`
+    const seenKeys = new Set(existing.map(key))
+    const seenNames = new Set(existing.map((i) => i.name))
+
+    for (const { declaration, unique } of declared) {
+      const list = Array.isArray(declaration) ? declaration : declaration?.columns
+      const label = `${unique ? "unique index" : "index"} (${(list ?? []).join(", ")})`
+      if (!Array.isArray(list) || list.length === 0) {
+        throw new Error(`Entity ${entityName}: ${label} needs at least one column`)
+      }
+      const seenColumns = new Set<string>()
+      for (const column of list) {
+        if (!columnNames.has(column)) throw new Error(`Entity ${entityName}: ${label}: "${column}" is not a column of the entity`)
+        if (seenColumns.has(column)) throw new Error(`Entity ${entityName}: ${label} lists "${column}" twice`)
+        seenColumns.add(column)
+      }
+      const name = !Array.isArray(declaration) && declaration.name ? declaration.name : indexName(tableName, list)
+      const index: IndexDefinition = { name, columns: [...list], unique, type: 'BTREE' }
+      if (seenKeys.has(key(index))) throw new Error(`Entity ${entityName}: ${label} is declared twice`)
+      if (seenNames.has(name)) throw new Error(`Entity ${entityName}: index name "${name}" is used twice`)
+      seenKeys.add(key(index))
+      seenNames.add(name)
+      result.push(index)
+    }
+    return result
   }
 
   /**

@@ -1,7 +1,10 @@
 import 'reflect-metadata';
 import * as http from "http";
-import { HttpMethod, IRouter, MatchedRoute, Middleware, NextFunction, ParsedQuery, Request, Response, RouteHandler, RouteParams } from '../server/index.js';
+import { HttpMethod, IRouter, MatchedRoute, Middleware, NextFunction, ParsedQuery, Request, Response, RouteHandler, RouteParams, UseOptions } from '../server/index.js';
+import type { AppRouteOptions, RouteUploadOptions } from './serverTypes.js';
+import { AuthChecks } from '../security/AccessControl.js';
 import { Scheduler, SchedulerOptions } from '../scheduler/index.js';
+import { CacheManagerOptions } from "../cacheManager/CacheAccessor.js";
 /** Main HTTP server class with routing, middleware, and dependency injection */
 declare class LyraServer {
     private routes;
@@ -13,6 +16,18 @@ declare class LyraServer {
     private controllersLoaded;
     private servicesRegistered;
     private schedulerEnabled;
+    /** Compiled `trust proxy` setting (see clientIp.ts) */
+    private trustProxy;
+    /** The HTTP server listen() started, and its open connections (for close()) */
+    private httpServer;
+    private connections;
+    private closing;
+    /** The legacy res.send() deprecation is logged once per process */
+    private static warnedLegacySend;
+    /** Classes warned as injected only because they are exported (once per class) */
+    private static warnedDiscovery;
+    /** The "proxy header while trust proxy is off" warning is logged once per process */
+    private static warnedUntrustedProxyHeader;
     constructor();
     /**
      * Set application setting
@@ -20,7 +35,9 @@ declare class LyraServer {
      * @param {any} value - Setting value
      * @returns {this} - Server instance for chaining
      * @example
-     * app.setSetting('trust proxy', true)
+     * app.setSetting('trust proxy', 1)              // behind one proxy (nginx): client IP from X-Forwarded-For
+     * app.setSetting('trust proxy', 'loopback')     // proxies on this machine
+     * app.setSetting('client ip header', 'x-real-ip') // a proxy that sets X-Real-IP instead
      * app.setSetting('request max size', '50mb')
      * app.setSetting('ssr', { engine: 'ejs', templates: './templates' })
      */
@@ -47,26 +64,87 @@ declare class LyraServer {
      */
     getScheduler(): Scheduler | undefined;
     /**
+     * Checks applied whenever a token authenticates: requests (inside authentication, so access_control and
+     * isAuthenticated see the result), AccessControl.authenticateToken() and authenticateRefreshToken()
+     * - isUserActive(user, context): false when the account can't sign in (deleted, banned...)
+     * - isSessionActive(claims, user, context): false when the token's session has ended (claims from
+     *   AccessControl.getNewToken(user, { sessionId }))
+     * A refused token counts as signed out (401 on protected routes). A check that throws answers 503
+     * (ServiceUnavailableException, logged once per outage): clients keep their session and retry.
+     * isSessionActive runs on every authenticated request (usually one query). LyraJS caches nothing, so a
+     * revocation takes effect at once; an app may cache its own answer briefly (see the example).
+     * @param {AuthChecks} checks - isUserActive / isSessionActive (sync or async)
+     * @returns {this} - Server instance for chaining
+     * @example
+     * app.useAuthChecks({
+     *   isUserActive: (user) => !user.deleted_at,
+     *   isSessionActive: (claims, user) => sessionService.isActive(user.id, claims.sessionId)
+     * })
+     *
+     * // Optional: cache the answer for 30 s (a revocation then takes up to 30 s)
+     * const recent = new Map<string, number>()
+     * app.useAuthChecks({
+     *   isSessionActive: async (claims, user) => {
+     *     const key = `${user.id}:${claims.sessionId}`
+     *     if ((recent.get(key) ?? 0) > Date.now()) return true
+     *     const active = await sessionService.isActive(user.id, claims.sessionId)
+     *     if (active) recent.set(key, Date.now() + 30_000)
+     *     else recent.delete(key)
+     *     return active
+     *   }
+     * })
+     */
+    useAuthChecks(checks: AuthChecks): this;
+    /**
      * Enable the cache manager (Redis)
      * Initializes Redis connection and enables caching functionality
      * When disabled, all cache operations will silently return without error
+     * Connection settings come from config/redis.yaml (path or host / port, username, password, db, tls)
+     * @param {CacheManagerOptions} [options] - Overrides redis.yaml's cache_prefix, on_reconnect, replay_queue_size
      * @returns {this} - Server instance for chaining
      * @example
      * app.useCacheManager()
+     * app.useCacheManager({ onReconnect: "clear" })
      */
-    useCacheManager(): this;
+    useCacheManager(options?: CacheManagerOptions): this;
     /**
      * Load controllers asynchronously
      * @returns {Promise<void>}
      */
     private loadControllersAsync;
     /**
-     * Register middleware or router
+     * Register a global middleware (optionally for a path) or mount a router
+     * Global middlewares run before routing, in order. Without placement options a middleware is appended; the
+     * built-in cors() is placed right before optionsHandler, so it answers preflights itself.
      * @param {string | Middleware | IRouter} pathOrHandler - Path, middleware, or router
-     * @param {Middleware | IRouter} [handler] - Optional middleware or router
+     * @param {Middleware | IRouter | UseOptions} [handlerOrOptions] - Middleware or router (after a path), or options
+     * @param {UseOptions} [options] - name, and one of before / after (a middleware's name) / first
      * @returns {this} - Server instance for chaining
+     * @throws {Error} - An unknown before / after name, a name already used, or several placements
+     * @example
+     * app.use(cors({ origin: ["https://app.example.com"], credentials: true })) // right before optionsHandler
+     * app.use(activeSession, { name: "activeSession", after: "accessMiddleware" })
+     * app.use("/admin", adminOnly, { before: "multipartMiddleware" })
      */
-    use(pathOrHandler: string | Middleware | IRouter, handler?: Middleware | IRouter): this;
+    use(pathOrHandler: string | Middleware | IRouter, handlerOrOptions?: Middleware | IRouter | UseOptions, options?: UseOptions): this;
+    /**
+     * Names of the global middlewares, in the order they run ("<anonymous>" for unnamed ones)
+     * @returns {string[]} - Names
+     */
+    getMiddlewareNames(): string[];
+    /**
+     * Removes a global middleware by name (a built-in, e.g. "optionsHandler", or one named with app.use)
+     * @param {string} name - Middleware name
+     * @returns {this} - Server instance for chaining
+     * @throws {Error} - When no middleware has that name
+     */
+    removeMiddleware(name: string): this;
+    private indexOfMiddleware;
+    /**
+     * Inserts a global middleware: first, before / after a named one, right before optionsHandler for the built-in
+     * cors() without placement options, appended otherwise
+     */
+    private placeMiddleware;
     /**
      * Serve static files from a directory with security protection against directory traversal
      * @param {string} urlPrefix - URL path prefix (e.g., '/public', '/static', '/assets')
@@ -156,64 +234,93 @@ declare class LyraServer {
      * Convention-based: All classes in src/services are services, all in src/repositories are repositories
      * Decorators are optional but can be used for explicit typing
      */
-    private autoDiscoverInjectables;
     /**
-     * Recursively get all files with specific extensions from a directory
+     * Warns about routes that differ only by a trailing slash: with "strict routing" false (the default in 3.0) they
+     * would match the same requests
      */
-    private getAllFiles;
+    private warnTrailingSlashCollisions;
+    /**
+     * Stops the app: the HTTP server stops accepting connections, in-flight requests get `timeout` ms to finish, then
+     * the remaining connections (slow downloads, open WebSockets) are destroyed; the scheduler is stopped, the cache's
+     * Redis connection and the database pool are closed. Idempotent; always resolves.
+     * @param {{ timeout?: number }} [options] - timeout for in-flight requests (default 10000 ms)
+     */
+    close(options?: {
+        timeout?: number;
+    }): Promise<void>;
+    private installSignalHandlers;
+    /**
+     * A registered service, repository or instance (mailer, logger, third-party libraries), from outside a request
+     * Services are registered by listen() (or `await app.autoRegister()`): call it after.
+     * @param {string | Function} nameOrClass - Property name ("userService") or class (UserService)
+     * @returns {T} - The registered instance
+     * @throws {Error} - Before registration, or for a name that isn't registered
+     * @example
+     * const server = await app.listen(port)
+     * app.resolve<RealtimeService>("realtimeService").attach(server)
+     */
+    resolve<T = any>(nameOrClass: string | (new (...args: any[]) => T)): T;
+    /** Legacy discovery: one deprecation warning per class, per process */
+    private warnImplicit;
     /**
      * Register GET route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    get(path: string, ...handlers: RouteHandler[]): this;
+    get(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
     /**
      * Register POST route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    post(path: string, ...handlers: RouteHandler[]): this;
+    post(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
     /**
      * Register PUT route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    put(path: string, ...handlers: RouteHandler[]): this;
+    put(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
     /**
      * Register DELETE route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    delete(path: string, ...handlers: RouteHandler[]): this;
+    delete(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
     /**
      * Register PATCH route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    patch(path: string, ...handlers: RouteHandler[]): this;
+    patch(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
     /**
      * Register OPTIONS route
      * @param {string} path - Route path
      * @param {...RouteHandler[]} handlers - Route handlers
      * @returns {this} - Server instance for chaining
      */
-    options(path: string, ...handlers: RouteHandler[]): this;
-    addRoute(method: HttpMethod, path: string, handlers: RouteHandler[], parserType?: 'json' | 'xml' | 'urlencoded' | 'raw'): void;
+    options(path: string, ...handlers: (RouteHandler | AppRouteOptions)[]): this;
+    addRoute(method: HttpMethod, path: string, handlers: RouteHandler[], parserType?: 'json' | 'xml' | 'urlencoded' | 'raw', upload?: RouteUploadOptions): void;
     pathToRegex(path: string): RegExp;
     extractParamNames(path: string): string[];
     matchRoute(method: HttpMethod, pathname: string): MatchedRoute | null;
     private parseSizeToBytes;
+    /**
+     * Reads and parses a request body (JSON, XML, urlencoded, raw text), decoded once as UTF-8, and sets req.rawBody
+     * (the bytes received). Multipart bodies are left to multipartMiddleware.
+     * @throws {PayloadTooLargeException} - Over "request max size" (from Content-Length, or while reading): 413
+     * @throws {ValidationException} - Malformed JSON / XML, or an XML DTD: 400
+     */
     parseBody(req: Request, parserType?: 'json' | 'xml' | 'urlencoded' | 'raw'): Promise<any>;
     parseCookies(req: Request): {
         [key: string]: string;
     };
     createRequest(req: Request, params: RouteParams, query: ParsedQuery): Request;
-    createResponse(res: Response): Response;
+    createResponse(res: Response, req?: Request): Response;
     private matchMiddlewarePath;
     /**
      * Check if a route handler needs parameter resolution
@@ -248,16 +355,70 @@ declare class LyraServer {
      * User type → looks for userRepository
      */
     private findRepositoryForEntity;
-    executeMiddlewares(req: Request, res: Response, pathname: string): Promise<void>;
+    /**
+     * Tells whether a response was sent (or started) on this request
+     * @private
+     */
+    private isResponseSent;
+    /**
+     * Runs one step of a chain (global middleware, route middleware or route handler)
+     * Resolves "next" when the step called next() and no response was sent, "sent" when the response was sent:
+     * the chain must stop there, whatever next() did. next(error) rejects, unless the response was already sent:
+     * then nothing can answer the error, so it is logged at debug level and the chain stops.
+     * @returns {Promise<'next' | 'sent'>}
+     * @private
+     */
+    private runStep;
+    /**
+     * Executes the global middlewares matching the path, in order
+     * Stops as soon as one of them sends the response (F7)
+     * @returns {Promise<boolean>} - True when a middleware sent the response (routing must be skipped)
+     */
+    executeMiddlewares(req: Request, res: Response, pathname: string): Promise<boolean>;
+    /**
+     * Executes route handlers (class middlewares, route middlewares, then the controller method), in order
+     * Stops as soon as one of them sends the response: a middleware that answered keeps the route from running (F1)
+     */
     private executeHandlers;
+    /**
+     * Client address of a request (`trust proxy`, `client ip header`)
+     * Warns once per process when a request carries the proxy header while no proxy is trusted: behind a proxy, every
+     * client would then share the proxy's address (one rate limit for all).
+     * @private
+     */
+    private resolveIp;
     handleRequest(req: Request, res: Response, next?: NextFunction): Promise<void>;
     /**
      * Start HTTP server on specified port
      * @param {number|string} port - Port number to listen on
-     * @param {() => void} [callback] - Optional callback when server starts
+     * @param {(() => void) | ListenOptions} [callbackOrOptions] - Callback when the server starts, or options:
+     *   callback, gracefulShutdown (true or { timeout, signals }: app.close() on SIGTERM / SIGINT, then exit)
      * @returns {Promise<http.Server>} - HTTP server instance
+     * @example
+     * await app.listen(port, { gracefulShutdown: true, callback: () => console.log("ready") })
      */
-    listen(port: number | string, callback?: () => void): Promise<http.Server>;
+    listen(port: number | string, callbackOrOptions?: (() => void) | ListenOptions): Promise<http.Server>;
 }
+/** Options of app.listen() */
+export interface ListenOptions {
+    /** Called when the server listens */
+    callback?: () => void;
+    /**
+     * app.close() on SIGTERM / SIGINT (container restarts, Ctrl+C), then the process exits. true: defaults
+     * (timeout 10 s, SIGTERM and SIGINT)
+     */
+    gracefulShutdown?: boolean | {
+        timeout?: number;
+        signals?: NodeJS.Signals[];
+    };
+}
+/**
+ * Closes what the core opened (the database pool, the cache's Redis connection), so a script exits by itself
+ * Idempotent. For an app, app.close() also stops the server and the scheduler.
+ * @example
+ * await doTheWork()
+ * await shutdown()
+ */
+export declare function shutdown(): Promise<void>;
 export declare function createServer(): LyraServer;
 export {};

@@ -4,12 +4,15 @@ import * as process from "node:process"
 import * as readline from "node:readline"
 
 import { LyraConsole } from '../../../console/LyraConsole'
+import { formatColumnDefault } from './columnDefault'
+import { sqlDefinition, sqlType } from '../differ/columnDefinition'
 import { EntitySchemaBuilder } from '../builder/EntitySchemaBuilder'
 import { SchemaIntrospector } from '../introspector/SchemaIntrospector'
 import { SchemaDiffer } from '../differ/SchemaDiffer'
 import { DatabaseSchema } from '../interfaces/DatabaseSchema'
 import {
   SchemaDiff,
+  ColumnChange,
   GenerateOptions,
   TableDefinition,
   ColumnDefinition,
@@ -23,7 +26,31 @@ import {
  * MigrationGenerator
  * Generates TypeScript migration files based on entity changes
  */
+/**
+ * Escapes SQL written inside the generated migration's template literals (`connection.query(`...`)`)
+ */
+const escapeForTemplate = (sql: string) =>
+  sql.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${")
+
+/** Quoted identifier (raw SQL) */
+const q = (name: string) => `\`${name}\``
+
+/** One `await connection.query(...)` line of a generated migration, from raw SQL */
+const emitQuery = (rawSql: string) => `    await connection.query(\`${escapeForTemplate(rawSql)}\`)\n`
+
+/** ADD CONSTRAINT ... FOREIGN KEY, as raw SQL */
+const rawAddForeignKey = (table: string, fk: ForeignKeyDefinition) =>
+  `ALTER TABLE ${q(table)} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${q(fk.column)}) ` +
+  `REFERENCES ${q(fk.referencedTable)} (${q(fk.referencedColumn)}) ` +
+  `ON UPDATE ${(fk.onUpdate || 'CASCADE').toUpperCase()} ON DELETE ${(fk.onDelete || 'RESTRICT').toUpperCase()}`
+
 export class MigrationGenerator {
+  /** Server version (SELECT VERSION()), read by generate(): some defaults need a recent server */
+  serverVersion?: string
+
+  /** Column renames the developer rejected ("table.from>to"), set by the rename prompt */
+  private rejectedColumnRenames: string[] = []
+
   constructor(private connection: any) {}
 
   /**
@@ -48,13 +75,20 @@ export class MigrationGenerator {
     }
 
     const currentSchema = await introspector.getCurrentSchema()
+    this.serverVersion = await this.readServerVersion()
 
     // 3. Diff the schemas
     const differ = new SchemaDiffer()
-    const diff = differ.diff(currentSchema, desiredSchema)
+    let diff = differ.diff(currentSchema, desiredSchema)
 
-    // 4. Prompt user to confirm detected renames
+    // 4. Prompt user to confirm detected renames; rejected ones: diff again without them (drop + add, with the
+    // indexes and keys of the real columns)
     await this.promptForRenameConfirmation(diff)
+    if (this.rejectedColumnRenames.length > 0) {
+      const confirmedTables = diff.tablesToRename
+      diff = differ.diff(currentSchema, desiredSchema, { rejectedColumnRenames: this.rejectedColumnRenames })
+      diff.tablesToRename = confirmedTables
+    }
 
     // 5. Check if there are any changes
     if (diff.isEmpty()) {
@@ -140,23 +174,16 @@ export class MigrationGenerator {
       }
     }
 
-    // Update diff with only confirmed renames
+    // Rejected column renames are a drop + add (never guessed: they differ in data). generate() diffs again without
+    // them, so indexes and keys are compared on the real columns.
+    const rejectedColumnRenames = diff.columnsToRename.filter(r => !confirmedColumnRenames.includes(r))
     diff.columnsToRename = confirmedColumnRenames
 
-    // For rejected column renames, add back to columnsToAdd and columnsToRemove
-    const rejectedColumnRenames = diff.columnsToRename.filter(
-      r => !confirmedColumnRenames.find(c => c.table === r.table && c.from === r.from)
-    )
-
     for (const rejected of rejectedColumnRenames) {
-      // Add back to removals
-      diff.columnsToRemove.push({
-        table: rejected.table,
-        column: rejected.from
-      })
-
-      // Note: The column should already be in columnsToAdd from the original detection
+      diff.columnsToRemove.push({ table: rejected.table, column: rejected.from })
+      if (rejected.toDefinition) diff.columnsToAdd.push({ table: rejected.table, column: rejected.toDefinition })
     }
+    this.rejectedColumnRenames = rejectedColumnRenames.map(r => `${r.table}.${r.from}>${r.to}`)
 
     diff.tablesToRename = confirmedTableRenames
   }
@@ -164,6 +191,16 @@ export class MigrationGenerator {
   /**
    * Helper to ask yes/no questions
    */
+  private async readServerVersion(): Promise<string | undefined> {
+    try {
+      const result = await this.connection.query("SELECT VERSION() AS version")
+      const rows = Array.isArray(result?.[0]) ? result[0] : result
+      return rows?.[0]?.version ? String(rows[0].version) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   private async askYesNo(question: string): Promise<boolean> {
     const rl = readline.createInterface({
       input: process.stdin,
@@ -233,11 +270,7 @@ export class MigrationGenerator {
       sql += `    await connection.query(\`RENAME TABLE \\\`${tableRename.from}\\\` TO \\\`${tableRename.to}\\\`\`)\n`
     }
 
-    // 2. Rename columns (before other operations)
-    for (const colRename of diff.columnsToRename) {
-      const renameSQL = this.generateRenameColumnSQL(colRename)
-      sql += `    ${renameSQL}\n`
-    }
+    // 2. Column renames: CHANGE COLUMN in step 7, with the column changes
 
     // 3. Drop foreign keys that will be removed
     for (const fkRemove of diff.foreignKeysToRemove) {
@@ -261,30 +294,33 @@ export class MigrationGenerator {
       sql += `    await connection.query(\`${addSQL}\`)\n`
     }
 
-    // 7. Modify columns - group by table and column to generate single MODIFY statement
-    const columnModifications = new Map<string, Map<string, any[]>>()
-    for (const colMod of diff.columnsToModify) {
-      if (!columnModifications.has(colMod.table)) {
-        columnModifications.set(colMod.table, new Map())
-      }
-      const tableModifications = columnModifications.get(colMod.table)!
-      if (!tableModifications.has(colMod.column)) {
-        tableModifications.set(colMod.column, [])
-      }
-      tableModifications.get(colMod.column)!.push(colMod)
+    // 7. Column changes (F27): foreign keys on the changed columns dropped, CHANGE COLUMN for confirmed renames and
+    // MODIFY COLUMN with the full definition, then the keys added back
+    const keysAround = diff.foreignKeysAroundColumnChanges ?? []
+    for (const key of keysAround) {
+      sql += emitQuery(`ALTER TABLE ${q(key.table)} DROP FOREIGN KEY ${q(key.before.name)}`)
     }
+    for (const statement of this.columnChangeStatements(diff, 'up')) sql += emitQuery(statement)
+    for (const key of keysAround) sql += emitQuery(rawAddForeignKey(key.table, key.after))
 
-    // Generate MODIFY statements (skip for now - needs full column definition)
-    // TODO: Implement proper MODIFY COLUMN with complete column definition
+    // 7b. Remove indexes (duplicates, undeclared). Before removing columns: dropping a column drops its indexes.
+    // Replaced indexes are handled with their replacement in step 9.
+    for (const idxRemove of diff.indexesToRemove) {
+      if (idxRemove.reason === 'replaced') continue
+      sql += `    await connection.query(\`${this.generateDropIndexSQL(idxRemove.table, idxRemove.index)}\`)\n`
+    }
 
     // 8. Remove columns
     for (const colRemove of diff.columnsToRemove) {
       sql += `    await connection.query(\`ALTER TABLE \\\`${colRemove.table}\\\` DROP COLUMN \\\`${colRemove.column}\\\`\`)\n`
     }
 
-    // 9. Add indexes
+    // 9. Add indexes (an index replacing one of the same name: DROP + ADD in a single ALTER TABLE, so a foreign
+    // key relying on it is never left without an index)
     for (const idxAdd of diff.indexesToAdd) {
-      const idxSQL = this.generateAddIndexSQL(idxAdd.table, idxAdd.index)
+      const idxSQL = idxAdd.replaces
+        ? this.generateReplaceIndexSQL(idxAdd.table, idxAdd.replaces.name, idxAdd.index)
+        : this.generateAddIndexSQL(idxAdd.table, idxAdd.index)
       sql += `    await connection.query(\`${idxSQL}\`)\n`
     }
 
@@ -294,11 +330,6 @@ export class MigrationGenerator {
         const idxSQL = this.generateAddIndexSQL(table.name, index)
         sql += `    await connection.query(\`${idxSQL}\`)\n`
       }
-    }
-
-    // 10. Remove indexes
-    for (const idxRemove of diff.indexesToRemove) {
-      sql += `    await connection.query(\`ALTER TABLE \\\`${idxRemove.table}\\\` DROP INDEX \\\`${idxRemove.index}\\\`\`)\n`
     }
 
     // 11. Add foreign keys
@@ -330,14 +361,35 @@ export class MigrationGenerator {
 
     // Reverse order: remove FKs, remove indexes, restore columns, restore tables, reverse renames
 
+    // 0. Column changes back to the previous definitions (keys on them dropped and added back with their old columns)
+    const keysAround = diff.foreignKeysAroundColumnChanges ?? []
+    for (const key of keysAround) {
+      sql += emitQuery(`ALTER TABLE ${q(key.table)} DROP FOREIGN KEY ${q(key.after.name)}`)
+    }
+    for (const statement of this.columnChangeStatements(diff, 'down')) sql += emitQuery(statement)
+    for (const key of keysAround) sql += emitQuery(rawAddForeignKey(key.table, key.before))
+
     // 1. Drop foreign keys that were added
     for (const fkAdd of diff.foreignKeysToAdd) {
       sql += `    await connection.query(\`ALTER TABLE \\\`${fkAdd.table}\\\` DROP FOREIGN KEY \\\`${fkAdd.foreignKey.name}\\\`\`)\n`
     }
 
-    // 2. Drop indexes that were added
+    // 2. Drop indexes that were added (a replacement gets the previous definition back, in one statement)
     for (const idxAdd of diff.indexesToAdd) {
-      sql += `    await connection.query(\`ALTER TABLE \\\`${idxAdd.table}\\\` DROP INDEX \\\`${idxAdd.index.name}\\\`\`)\n`
+      const idxSQL = idxAdd.replaces
+        ? this.generateReplaceIndexSQL(idxAdd.table, idxAdd.index.name, idxAdd.replaces)
+        : this.generateDropIndexSQL(idxAdd.table, idxAdd.index.name)
+      sql += `    await connection.query(\`${idxSQL}\`)\n`
+    }
+
+    // 2b. Restore indexes that were removed (not those on columns this migration removes: not restored either)
+    for (const idxRemove of diff.indexesToRemove) {
+      if (idxRemove.reason === 'replaced' || !idxRemove.definition) continue
+      const removedColumns = new Set(
+        diff.columnsToRemove.filter(c => c.table === idxRemove.table).map(c => c.column.toLowerCase())
+      )
+      if (idxRemove.definition.columns.some(c => removedColumns.has(String(c).toLowerCase()))) continue
+      sql += `    await connection.query(\`${this.generateAddIndexSQL(idxRemove.table, idxRemove.definition)}\`)\n`
     }
 
     // 3. Drop columns that were added
@@ -345,17 +397,7 @@ export class MigrationGenerator {
       sql += `    await connection.query(\`ALTER TABLE \\\`${colAdd.table}\\\` DROP COLUMN \\\`${colAdd.column.name}\\\`\`)\n`
     }
 
-    // 4. Reverse column renames (rename back)
-    for (const colRename of diff.columnsToRename) {
-      const reverseRename: ColumnRename = {
-        table: colRename.table,
-        from: colRename.to,
-        to: colRename.from,
-        confidence: colRename.confidence
-      }
-      const renameSQL = this.generateRenameColumnSQL(reverseRename)
-      sql += `    ${renameSQL}\n`
-    }
+    // 4. Column renames are reversed with the column changes (step 0)
 
     // 5. Restore tables that were dropped
     for (const tableName of diff.tablesToDrop) {
@@ -402,8 +444,20 @@ export class MigrationGenerator {
       sql += `      "${addSQL}",\n`
     }
 
+    for (const statement of this.columnChangeStatements(diff, 'up')) {
+      sql += `      "${escapeForTemplate(statement).replace(/"/g, '\\"')}",\n`
+    }
+
+    for (const idxRemove of diff.indexesToRemove) {
+      if (idxRemove.reason === 'replaced') continue
+      const idxSQL = this.generateDropIndexSQL(idxRemove.table, idxRemove.index).replace(/"/g, '\\"')
+      sql += `      "${idxSQL}",\n`
+    }
+
     for (const idxAdd of diff.indexesToAdd) {
-      const idxSQL = this.generateAddIndexSQL(idxAdd.table, idxAdd.index).replace(/"/g, '\\"')
+      const idxSQL = (idxAdd.replaces
+        ? this.generateReplaceIndexSQL(idxAdd.table, idxAdd.replaces.name, idxAdd.index)
+        : this.generateAddIndexSQL(idxAdd.table, idxAdd.index)).replace(/"/g, '\\"')
       sql += `      "${idxSQL}",\n`
     }
 
@@ -442,35 +496,11 @@ export class MigrationGenerator {
 
     const columnDefs: string[] = []
 
-    // Add columns
+    // Add columns: full definitions (explicit NULL / NOT NULL: MariaDB < 10.10 turns a TIMESTAMP without it into
+    // NOT NULL with an automatic default). No inline UNIQUE: unique indexes come from table.indexes (F12).
     for (const col of table.columns) {
-      let colDef = `\\\`${col.name}\\\` ${col.type.toUpperCase()}`
-
-      // Handle ENUM values
-      if (col.type.toUpperCase() === 'ENUM' && col.enumValues && col.enumValues.length > 0) {
-        const enumVals = col.enumValues.map(v => `'${v}'`).join(', ')
-        colDef += `(${enumVals})`
-      } else if (col.length) {
-        colDef += `(${col.length})`
-      }
-
-      if (col.autoIncrement) {
-        colDef += ' AUTO_INCREMENT'
-      }
-
-      if (!col.nullable) {
-        colDef += ' NOT NULL'
-      }
-
-      if (col.unique) {
-        colDef += ' UNIQUE'
-      }
-
-      if (col.default !== undefined && col.default !== null) {
-        colDef += ` DEFAULT '${col.default}'`
-      }
-
-      columnDefs.push(colDef)
+      const definition = sqlDefinition(col, undefined, { table: table.name, serverVersion: this.serverVersion })
+      columnDefs.push(`\\\`${col.name}\\\` ${escapeForTemplate(definition)}`)
     }
 
     sql += columnDefs.join(', ')
@@ -490,25 +520,8 @@ export class MigrationGenerator {
    * Generate ADD COLUMN SQL
    */
   private generateAddColumnSQL(tableName: string, column: ColumnDefinition): string {
-    let sql = `ALTER TABLE \\\`${tableName}\\\` ADD COLUMN \\\`${column.name}\\\` ${column.type.toUpperCase()}`
-
-    // Handle ENUM values
-    if (column.type.toUpperCase() === 'ENUM' && column.enumValues && column.enumValues.length > 0) {
-      const enumVals = column.enumValues.map(v => `'${v}'`).join(', ')
-      sql += `(${enumVals})`
-    } else if (column.length) {
-      sql += `(${column.length})`
-    }
-
-    if (!column.nullable) {
-      sql += ' NOT NULL'
-    }
-
-    if (column.default !== undefined && column.default !== null) {
-      sql += ` DEFAULT '${column.default}'`
-    }
-
-    return sql
+    const definition = sqlDefinition(column, undefined, { table: tableName, serverVersion: this.serverVersion })
+    return `ALTER TABLE \\\`${tableName}\\\` ADD COLUMN \\\`${column.name}\\\` ${escapeForTemplate(definition)}`
   }
 
   /**
@@ -516,6 +529,59 @@ export class MigrationGenerator {
    */
   private generateModifyColumnSQL(tableName: string, columnName: string, newType: any): string {
     return `ALTER TABLE \\\`${tableName}\\\` MODIFY COLUMN \\\`${columnName}\\\` ${newType}`
+  }
+
+  /**
+   * Generate DROP INDEX SQL
+   */
+  private generateDropIndexSQL(tableName: string, indexName: string): string {
+    return `ALTER TABLE \\\`${tableName}\\\` DROP INDEX \\\`${indexName}\\\``
+  }
+
+  /**
+   * Generate the SQL replacing an index by another of the same name, in one ALTER TABLE
+   * (MySQL 8 and MariaDB apply both clauses together, so a foreign key needing the index stays covered)
+   */
+  private generateReplaceIndexSQL(tableName: string, droppedName: string, index: IndexDefinition): string {
+    return this.generateAddIndexSQL(tableName, index)
+      .replace(` ADD `, ` DROP INDEX \\\`${droppedName}\\\`, ADD `)
+  }
+
+  /**
+   * Column change statements, as raw SQL (escaped when written): CHANGE COLUMN for confirmed renames, MODIFY COLUMN for
+   * changed columns, each with the full definition (UNSIGNED, charset, collation, ON UPDATE, comment kept from the
+   * database). 'down' restores the previous definitions and names.
+   */
+  private columnChangeStatements(diff: SchemaDiff, direction: 'up' | 'down'): string[] {
+    const context = (table: string) => ({ table, serverVersion: this.serverVersion })
+    const renames = diff.columnsToRename.filter(r => r.fromDefinition && r.toDefinition)
+    const modified = new Map<string, ColumnChange>()
+    for (const change of diff.columnsToModify) {
+      const key = `${change.table}.${change.column}`
+      if (!modified.has(key) && change.fromDefinition && change.toDefinition) modified.set(key, change)
+    }
+
+    const statements: string[] = []
+    if (direction === 'up') {
+      for (const r of renames) {
+        const definition = sqlDefinition(r.toDefinition!, r.fromDefinition, context(r.table))
+        statements.push(`ALTER TABLE ${q(r.table)} CHANGE COLUMN ${q(r.from)} ${q(r.to)} ${definition}`)
+      }
+      for (const c of modified.values()) {
+        const definition = sqlDefinition(c.toDefinition!, c.fromDefinition, context(c.table))
+        statements.push(`ALTER TABLE ${q(c.table)} MODIFY COLUMN ${q(c.column)} ${definition}`)
+      }
+    } else {
+      for (const c of modified.values()) {
+        const definition = sqlDefinition(c.fromDefinition!, c.fromDefinition, context(c.table))
+        statements.push(`ALTER TABLE ${q(c.table)} MODIFY COLUMN ${q(c.column)} ${definition}`)
+      }
+      for (const r of renames) {
+        const definition = sqlDefinition(r.fromDefinition!, r.fromDefinition, context(r.table))
+        statements.push(`ALTER TABLE ${q(r.table)} CHANGE COLUMN ${q(r.to)} ${q(r.from)} ${definition}`)
+      }
+    }
+    return statements
   }
 
   /**
@@ -589,8 +655,33 @@ export class MigrationGenerator {
       console.log(`  ${YELLOW}⚠️  Columns to remove: ${diff.columnsToRemove.length}${RESET}`)
     }
 
-    if (diff.columnsToModify.length > 0) {
-      console.log(`  ${CYAN}✓ Columns to modify: ${diff.columnsToModify.length}${RESET}`)
+    const changedColumns = new Map<string, ColumnChange[]>()
+    for (const change of diff.columnsToModify) {
+      const key = `${change.table}.${change.column}`
+      changedColumns.set(key, [...(changedColumns.get(key) ?? []), change])
+    }
+    if (changedColumns.size > 0) {
+      console.log(`  ${CYAN}✓ Columns to modify: ${changedColumns.size}${RESET}`)
+      changedColumns.forEach((changes, key) => {
+        const what = changes.map(c => c.changeType.replace('_CHANGE', '').toLowerCase().replace('_', '-')).join(', ')
+        const first = changes[0]
+        const types = first.fromDefinition && first.toDefinition ? ` (${sqlType(first.fromDefinition)} → ${sqlType(first.toDefinition)})` : ''
+        console.log(`    ${CYAN}- ${key}: ${what}${types}${RESET}`)
+      })
+    }
+    if (changedColumns.size > 0 || diff.columnsToRename.length > 0) {
+      console.log(`  ${YELLOW}ℹ MODIFY / CHANGE COLUMN can rebuild the table and lock writes while it runs: on large tables, run it off-peak or with an online schema change tool${RESET}`)
+    }
+
+    const narrowing = [...changedColumns.entries()].filter(([, changes]) => (changes[0].narrowing ?? []).length > 0)
+    if (narrowing.length > 0) {
+      console.log(`  ${RED}⚠️  Narrowing column changes (destructive): ${narrowing.length}. In strict mode (the default), MySQL refuses the migration instead of losing data: fix the rows first.${RESET}`)
+      for (const [key, changes] of narrowing) {
+        for (const issue of changes[0].narrowing ?? []) {
+          const rows = issue.query ? `rows in the way: ${issue.query}` : `this conversion can't be checked by one query: check the values first`
+          console.log(`    ${RED}- ${key}: ${issue.reason}; ${rows}${RESET}`)
+        }
+      }
     }
 
     if (diff.columnsToRename.length > 0) {
@@ -598,8 +689,46 @@ export class MigrationGenerator {
       diff.columnsToRename.forEach(r => console.log(`    ${CYAN}- ${r.table}.${r.from} → ${r.to}${RESET}`))
     }
 
-    if (diff.indexesToAdd.length > 0) {
-      console.log(`  ${GREEN}✓ Indexes to add: ${diff.indexesToAdd.length}${RESET}`)
+    const newIndexes = diff.indexesToAdd.filter(i => !i.replaces)
+    if (newIndexes.length > 0) {
+      console.log(`  ${GREEN}✓ Indexes to add: ${newIndexes.length}${RESET}`)
+    }
+
+    // A unique index added to an existing table fails on duplicate rows: the query that lists them
+    const uniqueAdds = diff.indexesToAdd.filter(i => i.index.unique)
+    if (uniqueAdds.length > 0) {
+      console.log(`  ${YELLOW}⚠️  Unique indexes added to existing tables: rows already duplicated make the migration fail. Find them with:${RESET}`)
+      uniqueAdds.forEach(i => {
+        const cols = i.index.columns.map(c => `\`${c}\``)
+        const notNull = cols.map(c => `${c} IS NOT NULL`).join(' AND ')
+        console.log(`    ${YELLOW}- ${i.table}.${i.index.name}: SELECT ${cols.join(', ')}, COUNT(*) AS \`rows\` FROM \`${i.table}\` WHERE ${notNull} GROUP BY ${cols.join(', ')} HAVING COUNT(*) > 1${RESET}`)
+      })
+    }
+
+    const replacedIndexes = diff.indexesToAdd.filter(i => i.replaces)
+    if (replacedIndexes.length > 0) {
+      console.log(`  ${CYAN}✓ Indexes to replace (same name, new definition): ${replacedIndexes.length}${RESET}`)
+      replacedIndexes.forEach(i => console.log(`    ${CYAN}- ${i.table}.${i.index.name} (${i.index.columns.join(', ')})${RESET}`))
+    }
+
+    const duplicates = diff.indexesToRemove.filter(i => i.reason === 'duplicate')
+    if (duplicates.length > 0) {
+      const plural = duplicates.length > 1 ? 'indexes' : 'index'
+      const word = duplicates.every(i => i.definition?.unique) ? `unique ${plural}` : plural
+      console.log(`  ${GREEN}✓ ${duplicates.length} duplicate ${word} removed (an identical declared index stays)${RESET}`)
+      duplicates.forEach(i => console.log(`    ${GREEN}- ${i.table}.${i.index}${RESET}`))
+    }
+
+    const uniquenessLost = diff.indexesToRemove.filter(i => i.losesUniqueness)
+    if (uniquenessLost.length > 0) {
+      console.log(`  ${RED}⚠️  Unique indexes dropped (uniqueness lost): ${uniquenessLost.length}${RESET}`)
+      uniquenessLost.forEach(i => console.log(`    ${RED}- ${i.table}.${i.index} (${i.definition?.columns.join(', ') ?? '?'})${RESET}`))
+    }
+
+    const otherRemovals = diff.indexesToRemove.filter(i => i.reason !== 'duplicate' && i.reason !== 'replaced' && !i.losesUniqueness)
+    if (otherRemovals.length > 0) {
+      console.log(`  ${YELLOW}⚠️  Indexes to remove: ${otherRemovals.length}${RESET}`)
+      otherRemovals.forEach(i => console.log(`    ${YELLOW}- ${i.table}.${i.index}${RESET}`))
     }
 
     const newTableFkCount = diff.tablesToCreate.reduce((sum, t) => sum + t.foreignKeys.length, 0)
