@@ -7,6 +7,7 @@ export * from "./Entity.js";
 export * from "./Fixture.js";
 export * from "./Hydrator.js";
 export * from "./Json.js";
+export { decodeJsonColumns } from "./jsonColumns.js";
 export * from "./migration/index.js";
 export * from "./ObjectCleaner.js";
 export * from "./QueryBuilder.js";

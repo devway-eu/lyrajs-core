@@ -121,7 +121,13 @@ settings: Json<{ format: "pdf" | "epub" }> | null = null
 > entity says which columns are JSON (`type: "json"`); the driver's field packet says whether the server sent a native
 > JSON column (MySQL), already decoded: its value is left alone, a JSON string included (`"123"` stays a string).
 > Any other column type (MariaDB stores JSON as text) is parsed; a string that isn't valid JSON is kept, with one
-> warning per column. Raw queries and builders without an entity are not decoded: type them with `fetch<T>()`. A
+> warning per column. Raw queries and builders without an entity follow the same rule (2.6.1): a result field whose
+> real table and column (`orgTable` / `orgName`, kept under aliases such as `b.metadata AS m`) is declared
+> `type: "json"` on an entity is decoded, so MySQL and MariaDB answer the same rows. Not covered: computed values
+> (`JSON_EXTRACT`, `COALESCE`...), derived tables and `UNION`s, which MariaDB sends without their table and column
+> (`JSON_EXTRACT` is text on MariaDB, decoded on MySQL: use `JSON_UNQUOTE(JSON_EXTRACT(...))` or parse it yourself).
+> Entities not imported yet are found by importing the entity folder once (`entity_dir` in `config/database.yaml`,
+> default `src/entity`). Rows read with `db.query` can go through `await decodeJsonColumns(rows, fields)`. A
 > string holding a JSON object given to a JSON column is stored as a JSON string (double encoding, warned once per
 > column): pass the object.
 - **Query Builder** - Improved query builder with additional methods and better type safety

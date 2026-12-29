@@ -1,9 +1,9 @@
 import "reflect-metadata";
 import * as fs from "node:fs";
-import * as path from "node:path";
 import * as process from "node:process";
 import { resolve } from "path";
 import { createHash } from "node:crypto";
+import { importEntityFolder } from "../../../orm/entityFolder.js";
 import { DatabaseSchema } from '../interfaces/DatabaseSchema.js';
 /**
  * EntitySchemaBuilder
@@ -204,24 +204,18 @@ export class EntitySchemaBuilder {
         if (!fs.existsSync(entityFolder)) {
             return entities;
         }
-        const files = fs.readdirSync(entityFolder)
-            .filter((f) => (f.endsWith(".ts") || f.endsWith(".js")) && !f.endsWith("~"));
-        for (const file of files) {
-            const modulePath = path.join(entityFolder, file);
-            try {
-                const entityModule = await import(`file://${modulePath}`);
-                const className = file.replace(/\.(ts|js)$/, "");
-                const EntityClass = entityModule[className];
-                if (!EntityClass) {
-                    console.warn(`Warning: Class ${className} not exported correctly in ${file}`);
-                    continue;
-                }
-                const instance = new EntityClass();
-                entities.push(instance);
-            }
-            catch (error) {
+        for (const { file, module: entityModule, error } of await importEntityFolder(entityFolder)) {
+            if (error) {
                 console.warn(`Warning: Could not load entity from ${file}:`, error);
+                continue;
             }
+            const className = file.replace(/\.(ts|js)$/, "");
+            const EntityClass = entityModule === null || entityModule === void 0 ? void 0 : entityModule[className];
+            if (!EntityClass) {
+                console.warn(`Warning: Class ${className} not exported correctly in ${file}`);
+                continue;
+            }
+            entities.push(new EntityClass());
         }
         return entities;
     }

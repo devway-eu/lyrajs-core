@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import { registerJsonColumnEntity } from "../../orm/jsonColumns.js";
 /**
  * Marks a class as an entity (table named after the class, lowercased)
  * @param {TableOptions} [options] - Composite indexes, built into migrations
@@ -24,6 +25,10 @@ export function Column(config) {
         const columns = (_a = Reflect.getMetadata("entity:columns", target)) !== null && _a !== void 0 ? _a : [];
         columns.push({ name: propertyKey, ...config });
         Reflect.defineMetadata("entity:columns", columns, target);
+        // Raw query rows decode JSON columns from this registry (MariaDB sends them as text)
+        if (String(config === null || config === void 0 ? void 0 : config.type).toLowerCase() === "json") {
+            registerJsonColumnEntity(target.constructor);
+        }
     };
 }
 /**

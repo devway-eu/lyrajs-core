@@ -13,6 +13,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`generated: "uuid7"`** - Time-ordered UUIDs (RFC 9562 v7): random v4 keys scatter inserts across InnoDB's clustered
   index, which slows inserts and bloats pages on large tables. To list in LYRAJS_IMPROVEMENT.md.
 
+## [2.6.1] - 2026-12-29
+
+### Fixed
+- **JSON columns of raw query rows on MariaDB (F30)** - `QueryBuilder` without an entity class (`raw(...).execute()`,
+  `fetch()`, `fetchOne()`, builder queries) answered JSON columns as mysql2 gives them: objects on MySQL 8 (native
+  JSON), strings on MariaDB (JSON stored as `LONGTEXT`). They now follow the entities' rule: a field whose
+  `orgTable` / `orgName` (the real table and column, under column and table aliases) is declared
+  `@Column({ type: "json" })` on an entity, and that the server didn't send as native JSON, has a string value parsed
+  once (a stored JSON string `"text"` reads as `text`, as on MySQL); invalid JSON is kept, with one warning per column.
+  MySQL 8 rows are unchanged (native JSON fields are skipped). Several result sets (multiple statements, `CALL`) are
+  decoded with their own fields; write results are left alone. Not covered, as MariaDB sends them without a table and
+  column: computed values (`JSON_EXTRACT` is text on MariaDB, decoded on MySQL), derived tables, `UNION`s.
+  Entities and raw rows share one rule (`decodeJsonValue`, used by `hydrateEntity`).
+
+### Added
+- **`decodeJsonColumns(rows, fields)`** - The same decoding for rows read with `db.query` (`await`; answers the rows,
+  decoded in place).
+- **`entity_dir` in `config/database.yaml`** - JSON columns are known from the `@Column` decorators of imported
+  entity modules; the first time a raw result names a table no imported entity declares, the entity folder is
+  imported once (`entity_dir`, relative to the project, default `src/entity`; e.g. `dist/entity` for an app run from
+  its build).
+
 ## [2.6.0] - 2026-12-28
 
 > Compatible fixes and additions. Changes of behaviour that could break an app ship behind an option or a deprecation

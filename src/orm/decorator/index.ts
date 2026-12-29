@@ -1,6 +1,7 @@
 import "reflect-metadata"
 
 import { ColumnType } from "@/core/orm"
+import { registerJsonColumnEntity } from "@/core/orm/jsonColumns"
 
 /**
  * An index declared on @Table: a column list, or a name and columns
@@ -39,6 +40,10 @@ export function Column(config: ColumnType) {
     const columns = Reflect.getMetadata("entity:columns", target) ?? []
     columns.push({ name: propertyKey, ...config })
     Reflect.defineMetadata("entity:columns", columns, target)
+    // Raw query rows decode JSON columns from this registry (MariaDB sends them as text)
+    if (String(config?.type).toLowerCase() === "json") {
+      registerJsonColumnEntity((target as { constructor: abstract new (...args: never[]) => unknown }).constructor)
+    }
   }
 }
 

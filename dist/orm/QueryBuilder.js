@@ -1,5 +1,6 @@
 import { db } from "../orm/Database.js";
 import { hydrateEntity } from "../orm/Hydrator.js";
+import { decodeJsonColumns } from "../orm/jsonColumns.js";
 /**
  * QueryBuilder class
  * Fluent query builder for constructing SQL queries programmatically
@@ -100,7 +101,8 @@ export class QueryBuilder {
         };
         /**
          * Runs the query and answers mysql2's `[rows, fields]` pair (unchanged, for `const [rows] = await ...execute()`)
-         * With an entity class given to the constructor, the rows inside the pair are mapped to instances.
+         * With an entity class given to the constructor, the rows inside the pair are mapped to instances; without one,
+         * their JSON columns are decoded the same way on MySQL and MariaDB (see decodeJsonColumns).
          * To get the rows themselves, use fetch() / fetchOne().
          * The rows are typed `unknown` unless given: `execute<BookRow[]>()`, or use `fetch<T>()`
          * @template R - Type of the first element (rows, or the write result for INSERT / UPDATE / DELETE)
@@ -111,10 +113,13 @@ export class QueryBuilder {
             if (Array.isArray(data) && Array.isArray(data[0]) && typeof this.entity === "function") {
                 return [this.mapRows(data[0], data[1]), data[1]];
             }
+            if (Array.isArray(data))
+                await decodeJsonColumns(data[0], data[1]);
             return data;
         };
         /**
-         * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any)
+         * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any; otherwise
+         * with their JSON columns decoded, see decodeJsonColumns)
          * Works after the builder methods and after raw(). Answers [] for a query that returns no rows (a write).
          * @template R - Row type
          * @returns {Promise<R[]>} - The rows
@@ -126,7 +131,9 @@ export class QueryBuilder {
             const [rows, fields] = (await db.query(this.sql, this.params));
             if (!Array.isArray(rows))
                 return [];
-            return (typeof this.entity === "function" ? this.mapRows(rows, fields) : rows);
+            if (typeof this.entity === "function")
+                return this.mapRows(rows, fields);
+            return (await decodeJsonColumns(rows, fields));
         };
         /**
          * Runs the query and answers its first row, or null (mapped to the entity class, if any)

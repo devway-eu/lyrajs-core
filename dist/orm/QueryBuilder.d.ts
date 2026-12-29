@@ -68,7 +68,8 @@ export declare class QueryBuilder {
     };
     /**
      * Runs the query and answers mysql2's `[rows, fields]` pair (unchanged, for `const [rows] = await ...execute()`)
-     * With an entity class given to the constructor, the rows inside the pair are mapped to instances.
+     * With an entity class given to the constructor, the rows inside the pair are mapped to instances; without one,
+     * their JSON columns are decoded the same way on MySQL and MariaDB (see decodeJsonColumns).
      * To get the rows themselves, use fetch() / fetchOne().
      * The rows are typed `unknown` unless given: `execute<BookRow[]>()`, or use `fetch<T>()`
      * @template R - Type of the first element (rows, or the write result for INSERT / UPDATE / DELETE)
@@ -76,7 +77,8 @@ export declare class QueryBuilder {
      */
     execute: <R = unknown>() => Promise<[R, FieldPacket[]]>;
     /**
-     * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any)
+     * Runs the query and answers its rows (mapped to the entity class given to the constructor, if any; otherwise
+     * with their JSON columns decoded, see decodeJsonColumns)
      * Works after the builder methods and after raw(). Answers [] for a query that returns no rows (a write).
      * @template R - Row type
      * @returns {Promise<R[]>} - The rows
