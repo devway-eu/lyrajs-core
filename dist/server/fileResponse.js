@@ -41,6 +41,12 @@ export function contentDisposition(filename, inline = false) {
     return `${inline ? "inline" : "attachment"}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 const cacheControl = (options) => {
+    if (options.cacheControl !== undefined) {
+        if (typeof options.cacheControl !== "string" || options.cacheControl.trim() === "") {
+            throw new Error(`cacheControl must be a non-empty string (got ${JSON.stringify(options.cacheControl)})`);
+        }
+        return options.cacheControl;
+    }
     const scope = options.public ? "public" : "private";
     return options.maxAge !== undefined ? `${scope}, max-age=${Math.max(0, Math.floor(options.maxAge))}` : `${scope}, no-cache`;
 };

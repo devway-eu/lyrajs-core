@@ -313,6 +313,19 @@ describe("streamed responses (F9 / I1)", () => {
     assert.strictEqual(finished, true)
   })
 
+  it("I16: res.stream(readable, { cacheControl }) sets it; the default stays private, no-cache", async () => {
+    const { url } = await serve((app) => {
+      app.get("/no-store", (_req: Any, res: Any) =>
+        res.stream(Readable.from([Buffer.from("x")]), { cacheControl: "private, no-store" })
+      )
+      app.get("/default", (_req: Any, res: Any) => res.stream(Readable.from([Buffer.from("x")])))
+    })
+    const noStore = await fetch(`${url}/no-store`)
+    assert.strictEqual(noStore.headers.get("cache-control"), "private, no-store")
+    assert.strictEqual(await noStore.text(), "x")
+    assert.strictEqual((await fetch(`${url}/default`)).headers.get("cache-control"), "private, no-cache")
+  })
+
   it("a stream error after the headers destroys the connection (no truncated file taken as complete)", async () => {
     const { url } = await serve((app) =>
       app.get("/broken", async (_req: Any, res: Any) => {
@@ -349,6 +362,29 @@ describe("res.sendFile()", () => {
   it("maxAge: private, max-age=...; public: true: public, max-age=...", async () => {
     assert.strictEqual((await fetch(`${(await app({ maxAge: 60 })).url}/file?name=report.pdf`)).headers.get("cache-control"), "private, max-age=60")
     assert.strictEqual((await fetch(`${(await app({ maxAge: 60, public: true })).url}/file?name=report.pdf`)).headers.get("cache-control"), "public, max-age=60")
+  })
+
+  it("I16: cacheControl is the whole Cache-Control header (maxAge / public ignored for it), on 200, 206 and 304", async () => {
+    const { url } = await app({ cacheControl: "private, no-store", maxAge: 60, public: true })
+    const full = await fetch(`${url}/file?name=report.pdf`)
+    assert.strictEqual(full.headers.get("cache-control"), "private, no-store")
+    const part = await fetch(`${url}/file?name=report.pdf`, { headers: { range: "bytes=0-3" } })
+    assert.strictEqual(part.status, 206)
+    assert.strictEqual(part.headers.get("cache-control"), "private, no-store")
+    const lastModified = full.headers.get("last-modified")!
+    const notModified = await fetch(`${url}/file?name=report.pdf`, { headers: { "if-modified-since": lastModified } })
+    assert.strictEqual(notModified.status, 304)
+    assert.strictEqual(notModified.headers.get("cache-control"), "private, no-store")
+  })
+
+  it("I16: an empty cacheControl is refused (500), nothing sent as the header", async () => {
+    const { url } = await app({ cacheControl: "  " })
+    const res = await fetch(`${url}/file?name=report.pdf`)
+    assert.strictEqual(res.status, 500)
+    assert.ok(
+      logs.some((l) => /cacheControl must be a non-empty string/.test(l.message)),
+      JSON.stringify(logs)
+    )
   })
 
   it("filename and inline: Content-Disposition", async () => {

@@ -21,6 +21,7 @@ let client: Redis
 let CacheAccessor: Any
 let RedisRateLimitStore: Any
 let rateLimit: Any
+let cacheManager: Any
 
 const cleanup = async () => {
   let cursor = "0"
@@ -58,7 +59,8 @@ if (!url) {
       client = url.startsWith("/")
         ? new Redis({ path: url, password: process.env.LYRA_TEST_REDIS_PASSWORD || undefined })
         : new Redis(url)
-      ;({ CacheAccessor } = await import("../src/cacheManager/index.ts"))
+      cacheManager = await import("../src/cacheManager/index.ts")
+      ;({ CacheAccessor } = cacheManager)
       ;({ RedisRateLimitStore } = await import("../src/server/rateLimitStores.ts"))
       ;({ rateLimit } = await import("../src/server/rateLimit.ts"))
       CacheAccessor.enable()
@@ -146,6 +148,63 @@ if (!url) {
       } finally {
         await admin.quit()
       }
+    })
+
+    it("F29: after an outage, reads answer misses until the missed deletes are replayed", async () => {
+      // Its own connection: its del is slowed down to hold the replay in flight
+      const own = client.duplicate()
+      if (own.status !== "ready") await new Promise((r) => own.once("ready", r))
+      const cache = new CacheAccessor()
+      cache.useClient(own, { prefix: `${root}f29:`, probeInterval: 100 })
+      await cache.set("a", "stale")
+      await cache.set("b", "kept")
+      const admin = client.duplicate()
+      const del = own.del.bind(own)
+      let replaying = false
+      ;(own as Any).del = async (...keys: string[]) => {
+        replaying = true
+        await new Promise((r) => setTimeout(r, 120)) // under the 200 ms command timeout (else the replay fails)
+        const deleted = await (del as Any)(...keys)
+        replaying = false
+        return deleted
+      }
+      try {
+        await admin.call("CLIENT", "PAUSE", "600")
+        assert.strictEqual(await cache.get("a"), null) // times out: outage
+        await cache.delete("a") // during the outage: queued
+        const started = Date.now()
+        while (!replaying && Date.now() - started < 3000) await new Promise((r) => setTimeout(r, 10))
+        assert.ok(replaying, "the probe started the replay")
+        assert.strictEqual(await cache.get("a"), null) // before: "stale", served while the DEL was in flight
+        assert.strictEqual(await cache.get("b"), null)
+        while (replaying) await new Promise((r) => setTimeout(r, 10))
+        await new Promise((r) => setTimeout(r, 20))
+        assert.strictEqual(await cache.get("a"), null)
+        assert.strictEqual(await cache.get("b"), "kept")
+      } finally {
+        await admin.quit()
+        await own.quit()
+      }
+    })
+
+    it("F28: slice.invalidateEntry / invalidateCache(slice.keyOf(...)) delete the entry the hook stored", async () => {
+      // Slices use the shared accessor
+      cacheManager.cacheAccessor.useClient(client, { prefix: `${root}slice:` })
+      const slice = cacheManager.createCacheSlice({
+        name: "post",
+        keysPrefix: "v1",
+        DefaultTTL: "1 minute",
+        schema: { allPosts: { keyBuilder: () => "all" }, byId: { keyBuilder: (id: Any) => String(id) } }
+      })
+      await (await slice.hooks.useAllPostsCache()).setCachedData(["a"])
+      await (await slice.hooks.useByIdCache(42)).setCachedData({ id: 42 })
+      const sliceKeys = async () => (await ownKeys()).filter((k) => k.startsWith(`${root}slice:`))
+      assert.deepStrictEqual(await sliceKeys(), [`${root}slice:v1:post:42`, `${root}slice:v1:post:all`])
+
+      assert.strictEqual(await slice.invalidateEntry("allPosts"), 1)
+      assert.strictEqual(await cacheManager.invalidateCache(slice.keyOf("byId", 42)), 1)
+      assert.deepStrictEqual(await sliceKeys(), [])
+      assert.strictEqual((await slice.hooks.useAllPostsCache()).cachedData, null)
     })
   })
 }

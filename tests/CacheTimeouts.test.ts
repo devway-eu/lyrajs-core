@@ -139,6 +139,99 @@ describe("a stalled Redis (connected, not answering)", () => {
   })
 })
 
+describe("F29: after an outage, the missed deletes are replayed before reads resume", () => {
+  /** Holds the client's DEL commands until open() (the replay "in flight"); fail() makes the next held one reject */
+  const gateDel = () => {
+    const original = redis.del.bind(redis)
+    let release!: () => void
+    let opened = new Promise<void>((r) => (release = r))
+    let failNext = false
+    let held = 0
+    redis.del = (async (...keys: string[]) => {
+      held++
+      await opened
+      if (failNext) {
+        failNext = false
+        throw new Error("Connection is closed.")
+      }
+      return original(...keys)
+    }) as typeof redis.del
+    return {
+      open: () => release(),
+      fail: () => (failNext = true),
+      reset: () => (opened = new Promise<void>((r) => (release = r))),
+      held: () => held
+    }
+  }
+
+  /** An outage started by a read on a client that went down, with "a" deleted during it (queued) */
+  const outageWithQueuedDelete = async () => {
+    await cache.set("a", "stale")
+    await cache.set("b", "kept")
+    redis.goDown()
+    assert.strictEqual(await cache.get("a"), null)
+    await cache.delete("a")
+  }
+
+  it("a read during the replay answers a miss without reaching Redis; reads resume once it's done", async () => {
+    await outageWithQueuedDelete()
+    const gate = gateDel()
+    redis.comeBack() // "ready": the replay starts, its DEL held
+    await sleep(5)
+    assert.strictEqual(gate.held(), 1)
+    const sent = redis.commands.length
+    assert.strictEqual(await cache.get("a"), null) // before: "stale", the invalidated value served once more
+    assert.strictEqual(await cache.get("b"), null)
+    assert.strictEqual(redis.commands.length, sent, "nothing sent while the replay runs")
+    gate.open()
+    await sleep(5)
+    assert.strictEqual(await cache.get("a"), null)
+    assert.strictEqual(await cache.get("b"), "kept")
+    assert.ok(logs.some((l) => l.level === "info" && /Redis is back/.test(l.message)))
+  })
+
+  it("a delete sent during the replay is replayed too before reads resume", async () => {
+    await outageWithQueuedDelete()
+    const gate = gateDel()
+    redis.comeBack()
+    await sleep(5)
+    await cache.delete("b") // during the replay: queued
+    gate.open()
+    await sleep(10)
+    assert.strictEqual(gate.held(), 2)
+    assert.strictEqual(await cache.get("b"), null)
+    assert.deepStrictEqual(redis.keys(), [])
+  })
+
+  it("a replay that fails keeps the outage on (reads miss) and the keys; the next probe replays them", async () => {
+    await outageWithQueuedDelete()
+    const gate = gateDel()
+    gate.fail()
+    redis.comeBack()
+    await sleep(5)
+    gate.open() // the replay fails
+    await sleep(5)
+    const sent = redis.commands.length
+    assert.strictEqual(await cache.get("b"), null)
+    assert.strictEqual(redis.commands.length, sent, "still in outage")
+    await sleep(250) // the probe (interval 100 ms) succeeds and replays
+    assert.ok(!redis.keys().includes("lyra:cache:a"), redis.keys().join(", "))
+    assert.strictEqual(await cache.get("b"), "kept")
+  })
+
+  it("two ends at once (the probe and the client's ready) replay once", async () => {
+    await outageWithQueuedDelete()
+    const gate = gateDel()
+    redis.comeBack()
+    redis.comeBack()
+    await sleep(5)
+    gate.open()
+    await sleep(10)
+    assert.strictEqual(gate.held(), 1)
+    assert.strictEqual(logs.filter((l) => /Redis is back/.test(l.message)).length, 1)
+  })
+})
+
 describe("a client that isn't ready (reconnecting)", () => {
   it("answers misses at once, sends nothing, queues deletes", async () => {
     await cache.set("a", 1)

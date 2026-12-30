@@ -17,6 +17,11 @@ export interface FileResponseOptions {
     maxAge?: number;
     /** Allow shared caches (CDNs) to store it: only for files that are the same for everyone */
     public?: boolean;
+    /**
+     * The whole Cache-Control header, e.g. "private, no-store" for a user's private file (no copy kept by the browser,
+     * e.g. on a shared computer). When given, maxAge and public don't change the header.
+     */
+    cacheControl?: string;
 }
 export interface StreamOptions extends FileResponseOptions {
     /** Content-Length, when known */

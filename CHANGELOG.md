@@ -13,6 +13,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`generated: "uuid7"`** - Time-ordered UUIDs (RFC 9562 v7): random v4 keys scatter inserts across InnoDB's clustered
   index, which slows inserts and bloats pages on large tables. To list in LYRAJS_IMPROVEMENT.md.
 
+## [2.6.2] - 2026-12-30
+
+### Added
+- **Database pool size** - `pool_size` in `config/database.yaml` (`pool_size: "%env(DB_POOL_SIZE)%"`) sets the mysql2
+  pool's `connectionLimit`, hard-coded to 10 until now. Missing or empty (an unset env variable) keeps 10; a string
+  from the env is converted; anything that isn't a positive integer stops the app at startup with
+  `database.pool_size must be a positive integer (got ...)`, never a silent fallback. `resolvePoolSize()` exported.
+  Template: `pool_size` in `database.yaml`, `DB_POOL_SIZE=10` in `.env.example`. Thinknaps: none to remove (a launch
+  need: `DB_POOL_SIZE=30`).
+- **`cacheControl` option on `res.sendFile()` / `res.stream()` (I16)** - The whole `Cache-Control` header, e.g.
+  `{ cacheControl: "private, no-store" }` for a user's private file (no copy kept by the browser, e.g. on a shared
+  computer); it is sent on 200, 206 and 304 answers alike, and `maxAge` / `public` no longer shape the header when it
+  is given. An empty value throws (a 500, never an empty header). Without it, the header is unchanged
+  (`private, no-cache` by default). Thinknaps: `FileSystemService.streamUserFile` (and `streamInvoicePdf`, same
+  pattern: its own headers, `flushHeaders()`, `pipeline`) can become
+  `res.sendFile(path, { cacheControl: "private, no-store", contentType, filename })`, which also adds ranges,
+  `Last-Modified` and 304s.
+- **Error routes receive the thrown error (I15)** - When the error handler forwards a thrown 400 / 401 / 403 / 404 /
+  409 / 422 / 500 to the app's `/error/<code>` route, the error is now in `req.error` (`this.req.error` in the
+  controller: message, `status`); it is undefined when the route is requested directly. Existing error routes are
+  unchanged (they ignore it). Template: `ErrorController`'s 4xx routes answer `this.req.error?.message`, falling back
+  to their old text; the 500 route keeps its fixed text (the message can hold internal details). Thinknaps: its
+  `ErrorController` (the template's, fixed texts) can take the thrown message the same way; routes that answer
+  `res.status(4xx).json({ message })` only to keep their message could throw an `HttpException` instead. Its upload
+  limit's 413 has no error route and already answers its message through the JSON fallback.
+- **`slice.keyOf(name, ...args)` / `slice.invalidateEntry(name, ...args)` (F28)** - See Fixed.
+
+### Changed
+- **The methods that answer return the response (I17)** - `res.json()`, `send()`, `xml()`, `html()`, `text()` and
+  `redirect()` returned nothing (`res.status()` already returned the response); they now return `res`, as Express
+  does, also when called after the headers were sent. A helper that answers a refusal and returns that value ("the
+  answer when refused, else null") is now truthy for its caller: before, `return this.res.status(403).json(...)`
+  returned `undefined`, the caller went on, and the refused step ran anyway. The `Controller` helpers that answer
+  return it too: `ok`, `created`, `noContent`, `badRequest`, `unauthorized`, `forbidden`, `notFound`, `conflict`,
+  `unprocessableEntity`, `serverError`, `respond`, `redirect`, `redirectToPath` (`Response`), and `render` /
+  `renderStatic` (`Promise<Response>`, once sent). `Middleware` and `RouteHandler` (and the rate limiter's `handler`)
+  accept handlers that return the response (`HandlerResult = void | Response | Promise<void | Response>`, exported),
+  so `app.get("/x", (req, res) => res.json(...))` type-checks; the value is ignored at runtime, as before.
+  **Upgrade step (types only, runtime unchanged):** a route method declared `: void` (or `Promise<void>`) that
+  returns `this.res.status(...).json(...)` or a Controller helper now fails to type-check (TS2322 "Type 'Response' is
+  not assignable to type 'void'"): drop `: void` or declare `: Response` (`Promise<Response | void>` when it may also
+  `return this.next(error)`). Apps made from an older template have 7 of them in `ErrorController` (`handle404`,
+  `handle500`, `handle401`, `handle403`, `handle400`, `handle409`, `handle422`); the 2.6.2 template declares them
+  `: Response`. The same goes for a subclass overriding a helper with `: void`. This is the only change apps need.
+  Thinknaps: its 7 `ErrorController` methods need the upgrade step; the boolean helper
+  `TwoFactorController.firstProof` (`false` once it answered, routes `return` on it) can return the response instead;
+  the suite checking a refused step changes nothing stays.
+
+### Fixed
+- **Invalidating a slice's entry by its key builder deleted nothing (F28)** - A slice's hook stores its value under
+  `[keysPrefix:]<slice name>:<keyBuilder(args)>`, but `schemas.x.keyBuilder(args)` answers only its own part, so the
+  documented `invalidateCache(postSlice.schemas.allPosts.keyBuilder())` deleted `all` instead of `post:all` (0 keys;
+  the value stayed until its TTL). `slice.keyOf(name, ...args)` answers the hook's full key (the hook builds its key
+  with it), and `slice.invalidateEntry(name, ...args)` deletes that entry; an unknown schema name throws.
+  `schemas.x.keyBuilder`, `slice.invalidate(...keys)` and `invalidateCache(...keys)` are unchanged (keys as given).
+  Thinknaps: none to remove (not affected: its answers are keyed by tag versions, nothing is deleted by key).
+- **After a Redis outage, reads resumed before the missed deletes were replayed (F29)** - When Redis answered again,
+  the outage ended first, then the deletes queued during it were sent (`on_reconnect: replay`, or the clear): a read
+  in between got a value one of those deletes was about to remove, served once more. The outage now stays on (reads
+  answer a miss, new deletes are queued) until the replay or clear is done; deletes queued during the replay are
+  replayed in turn, then "Redis is back" is logged and reads resume. A replay that fails keeps the outage on and its
+  keys, as before; the probe and the client's `ready` arriving together run one replay. Thinknaps: none to remove (not
+  worked around; the `cache-redis-down` suite checks the replay itself).
+
 ## [2.6.1] - 2026-12-29
 
 ### Fixed

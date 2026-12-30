@@ -98,6 +98,8 @@ export const errorHandler = async (error, req, res, _next) => {
             const errorRoute = server.matchRoute('GET', errorPath);
             if (errorRoute) {
                 req.params = errorRoute.params;
+                // The route can answer with the thrown message (and status): without it, it could only show a fixed text
+                req.error = httpError;
                 res.statusCode = status;
                 // Execute error route handlers
                 try {

@@ -55,6 +55,11 @@ export interface FileResponseOptions {
   maxAge?: number
   /** Allow shared caches (CDNs) to store it: only for files that are the same for everyone */
   public?: boolean
+  /**
+   * The whole Cache-Control header, e.g. "private, no-store" for a user's private file (no copy kept by the browser,
+   * e.g. on a shared computer). When given, maxAge and public don't change the header.
+   */
+  cacheControl?: string
 }
 
 export interface StreamOptions extends FileResponseOptions {
@@ -75,6 +80,12 @@ export function contentDisposition(filename: string, inline = false): string {
 }
 
 const cacheControl = (options: FileResponseOptions) => {
+  if (options.cacheControl !== undefined) {
+    if (typeof options.cacheControl !== "string" || options.cacheControl.trim() === "") {
+      throw new Error(`cacheControl must be a non-empty string (got ${JSON.stringify(options.cacheControl)})`)
+    }
+    return options.cacheControl
+  }
   const scope = options.public ? "public" : "private"
   return options.maxAge !== undefined ? `${scope}, max-age=${Math.max(0, Math.floor(options.maxAge))}` : `${scope}, no-cache`
 }

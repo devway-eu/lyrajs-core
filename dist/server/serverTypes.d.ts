@@ -30,6 +30,14 @@ export interface Request extends IncomingMessage {
     body: any;
     /** The body's bytes as received (JSON, text, XML, urlencoded bodies; not multipart), e.g. to check a signature */
     rawBody?: Buffer;
+    /**
+     * In an error route (/error/<code>) reached through the error handler: the error thrown, with its message and
+     * status (HttpException). Undefined when the route is requested directly. A 500's message can hold internal
+     * details: show it only outside production.
+     */
+    error?: Error & {
+        status?: number;
+    };
     cookies: {
         [key: string]: string;
     };
@@ -55,33 +63,34 @@ export interface Response extends ServerResponse {
     /**
      * Send JSON response
      * @param {any} data - Data to send as JSON
-     * @returns {void}
+     * @returns {Response} - The response, as the other answering methods (xml, html, text, send, redirect): a helper
+     *   can `return res.status(403).json(...)` and its caller sees a truthy value
      */
-    json: (data: any) => void;
+    json: (data: any) => Response;
     /**
      * Send XML response
      * @param {any} data - Data to send as XML
-     * @returns {void}
+     * @returns {Response}
      */
-    xml: (data: any) => void;
+    xml: (data: any) => Response;
     /**
      * Send HTML response
      * @param {any} data - Data to send as HTML
-     * @returns {void}
+     * @returns {Response}
      */
-    html: (data: any) => void;
+    html: (data: any) => Response;
     /**
      * Send plain text response
      * @param {any} data - Data to send as plain text
-     * @returns {void}
+     * @returns {Response}
      */
-    text: (data: any) => void;
+    text: (data: any) => Response;
     /**
      * Send response data
      * @param {any} data - Data to send
-     * @returns {void}
+     * @returns {Response}
      */
-    send: (data: any) => void;
+    send: (data: any) => Response;
     /**
      * Set HTTP status code
      * @param {number} code - HTTP status code
@@ -91,19 +100,19 @@ export interface Response extends ServerResponse {
     /**
      * Redirect to URL
      * @param {string} url - Target URL
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    redirect(url: string): void;
+    redirect(url: string): Response;
     /**
      * Redirect to URL with status code
      * @param {number} statusCode - HTTP redirect status code
      * @param {string} url - Target URL
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    redirect(statusCode: number, url: string): void;
+    redirect(statusCode: number, url: string): Response;
     /**
-     * Sends a stream and resolves when the response finished (Cache-Control: private, no-cache unless maxAge /
-     * public are given). A stream error after the headers destroys the connection.
+     * Sends a stream and resolves when the response finished (Cache-Control: private, no-cache unless cacheControl,
+     * maxAge or public are given). A stream error after the headers destroys the connection.
      */
     stream(readable: import('node:stream').Readable, options?: import('./fileResponse.js').StreamOptions): Promise<void>;
     /**
@@ -140,21 +149,26 @@ export interface CookieOptions {
     partitioned?: boolean;
 }
 /**
+ * What a middleware or route handler may return: nothing, or the response, since the methods that answer return it
+ * (res.json(), send()..., the Controller helpers). The value is ignored; a promise is awaited.
+ */
+export type HandlerResult = void | Response | Promise<void | Response>;
+/**
  * Middleware function signature
  * @param {Request} req - HTTP request object
  * @param {Response} res - HTTP response object
  * @param {NextFunction} next - Next middleware function
- * @returns {void | Promise<void>}
+ * @returns {HandlerResult} - Nothing, or the response it answered with (`return res.status(403).json(...)`)
  */
-export type Middleware = (req: Request | any, res: Response, next: NextFunction) => void | Promise<void>;
+export type Middleware = (req: Request | any, res: Response, next: NextFunction) => HandlerResult;
 /**
  * Route handler function signature
  * @param {Request} req - HTTP request object
  * @param {Response} res - HTTP response object
  * @param {NextFunction} next - Next function in chain
- * @returns {void | Promise<void>}
+ * @returns {HandlerResult} - Nothing, or the response it answered with (`return res.json(...)`)
  */
-export type RouteHandler = (req: Request, res: Response, next: NextFunction) => void | Promise<void>;
+export type RouteHandler = (req: Request, res: Response, next: NextFunction) => HandlerResult;
 /** Internal route structure (not exported to avoid conflict with Route decorator) */
 interface Route {
     pattern: RegExp;

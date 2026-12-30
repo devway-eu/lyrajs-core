@@ -1194,47 +1194,51 @@ class LyraServer {
         // JSON response
         res.json = (data) => {
             if (res.headersSent) {
-                return;
+                return res;
             }
             (res as any)._responseSent = true;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify(data));
+            return res;
         };
 
         // XML response
         res.xml = (data) => {
             if (res.headersSent) {
-                return;
+                return res;
             }
             (res as any)._responseSent = true;
             res.setHeader('Content-Type', 'application/xml');
             res.end(serializeToXML(data));
+            return res;
         };
 
         // HTML response
         res.html = (data) => {
             if (res.headersSent) {
-                return;
+                return res;
             }
             (res as any)._responseSent = true;
             res.setHeader('Content-Type', 'text/html');
             res.end(String(data));
+            return res;
         };
 
         // Text response
         res.text = (data) => {
             if (res.headersSent) {
-                return;
+                return res;
             }
             (res as any)._responseSent = true;
             res.setHeader('Content-Type', 'text/plain');
             res.end(String(data));
+            return res;
         };
 
         // Send response
         res.send = (data) => {
             if (res.headersSent) {
-                return;
+                return res;
             }
             (res as any)._responseSent = true;
             const isBytes = Buffer.isBuffer(data) || data instanceof Uint8Array;
@@ -1252,7 +1256,7 @@ class LyraServer {
                     if (!res.getHeader('Content-Type')) res.setHeader('Content-Type', 'text/html');
                     res.end(String(data));
                 }
-                return;
+                return res;
             }
 
             const replacedType = typeof data !== 'object' && res.getHeader('Content-Type') !== undefined &&
@@ -1271,6 +1275,7 @@ class LyraServer {
                 res.setHeader('Content-Type', 'text/html');
                 res.end(String(data));
             }
+            return res;
         };
 
         // A stream piped into the response has started it (F9): pipe() emits "pipe" on the destination
@@ -1300,6 +1305,7 @@ class LyraServer {
                 res.setHeader('Location', statusCodeOrUrl);
             }
             res.end();
+            return res;
         };
 
         // Set cookie

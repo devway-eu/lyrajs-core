@@ -148,6 +148,18 @@ settings: Json<{ format: "pdf" | "epub" }> | null = null
 - **Multi-file Support** - Separate configs for database, security, routing, and parameters
 - **Type Safety** - Improved TypeScript types for configuration values
 
+**Database pool size** - `config/database.yaml` sets how many connections the pool may open:
+
+```yaml
+database:
+  # ...
+  pool_size: "%env(DB_POOL_SIZE)%"
+```
+
+`DB_POOL_SIZE=30` in `.env` opens up to 30 connections; when `pool_size` is missing or empty (variable unset), the pool
+keeps the default of 10. Any other value (`0`, `2.5`, `thirty`) stops the app at startup with an error naming
+`pool_size`. Keep it under the server's `max_connections`, counting every process of the app.
+
 ### 8. Authentication & Authorization
 - **JWT Authentication** - Token generation and validation
 - **Role-Based Access Control (RBAC)** - Route protection based on user roles

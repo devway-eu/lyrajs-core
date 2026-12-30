@@ -53,6 +53,8 @@ export declare class CacheAccessor {
     private initialized;
     private options;
     private outage;
+    /** An end of outage (replay / clear) is running: a second one (the probe and "ready" together) waits for it */
+    private ending;
     private pendingDeletes;
     private replayOverflowed;
     private probeTimer;
@@ -99,7 +101,12 @@ export declare class CacheAccessor {
     private stopProbe;
     /** One command; skipped while the client reconnects (its "ready" ends the outage then) */
     private probe;
-    /** Redis answers again (the probe, or the client's "ready"): end of the outage, replay or clear as configured */
+    /**
+     * Redis answers again (the probe, or the client's "ready"): replay or clear as configured, then end the outage
+     * The outage stays on until the replay (or the clear) is done: reads answer a miss and new deletes are queued, so a
+     * read never gets a value one of the missed deletes is about to remove (F29). Deletes queued during the replay are
+     * replayed in turn. A replay that fails keeps the outage on and its keys, and the probe tries again.
+     */
     private endOutage;
     /**
      * Runs one cache operation: at once with its fallback during an outage or while the client isn't ready, else with

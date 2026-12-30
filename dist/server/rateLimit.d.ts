@@ -15,7 +15,7 @@ export interface RateLimitOptions {
     statusCode?: number;
     keyGenerator?: (req: Request) => string;
     skip?: (req: Request) => boolean;
-    handler?: (req: Request, res: Response) => void;
+    handler?: (req: Request, res: Response) => void | Response;
     /** Where counters are kept (default: in memory, per process). See RedisRateLimitStore. rateLimit() only. */
     store?: RateLimitStore;
     /** When the store fails (default "memory"). rateLimit() only. */
@@ -45,9 +45,9 @@ export interface RateLimitOptions {
  * app.use('/api', limiter);
  * ```
  */
-export declare function rateLimit(options: RateLimitOptions): (req: Request, res: Response, next: NextFunction) => Promise<void>;
+export declare function rateLimit(options: RateLimitOptions): (req: Request, res: Response, next: NextFunction) => Promise<void | Response>;
 /**
  * Create a rate limiter with sliding window algorithm
  * More accurate but slightly more expensive
  */
-export declare function rateLimitSliding(options: RateLimitOptions): (req: Request, res: Response, next: NextFunction) => void;
+export declare function rateLimitSliding(options: RateLimitOptions): (req: Request, res: Response, next: NextFunction) => void | Response;

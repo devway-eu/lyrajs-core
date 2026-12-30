@@ -164,6 +164,8 @@ export class CacheAccessor {
   private options: ResolvedOptions = { ...DEFAULT_OPTIONS }
 
   private outage = false
+  /** An end of outage (replay / clear) is running: a second one (the probe and "ready" together) waits for it */
+  private ending = false
   private pendingDeletes = new Set<string>()
   private replayOverflowed = false
   private probeTimer: ReturnType<typeof setTimeout> | null = null
@@ -293,6 +295,7 @@ export class CacheAccessor {
     this.cache = client
     this.initialized = true
     this.outage = false
+    this.ending = false
     this.pendingDeletes = new Set()
     this.replayOverflowed = false
 
@@ -362,34 +365,55 @@ export class CacheAccessor {
     this.startProbe()
   }
 
-  /** Redis answers again (the probe, or the client's "ready"): end of the outage, replay or clear as configured */
+  /**
+   * Redis answers again (the probe, or the client's "ready"): replay or clear as configured, then end the outage
+   * The outage stays on until the replay (or the clear) is done: reads answer a miss and new deletes are queued, so a
+   * read never gets a value one of the missed deletes is about to remove (F29). Deletes queued during the replay are
+   * replayed in turn. A replay that fails keeps the outage on and its keys, and the probe tries again.
+   */
   private async endOutage() {
-    if (!this.outage) return
-    this.outage = false
+    if (!this.outage || this.ending) return
+    this.ending = true
     this.stopProbe()
-    logger.info("Cache: Redis is back")
-
-    const keys = [...this.pendingDeletes]
-    const overflowed = this.replayOverflowed
-    this.pendingDeletes = new Set()
-    this.replayOverflowed = false
-
+    const client = this.cache
     try {
-      if (this.options.onReconnect === "clear" || (this.options.onReconnect === "replay" && overflowed)) {
-        if (overflowed) {
-          logger.warn("Cache: the replay queue overflowed during the outage, clearing the cache prefix instead")
+      let clear = this.options.onReconnect === "clear"
+      for (;;) {
+        const keys = [...this.pendingDeletes]
+        const overflowed = this.replayOverflowed
+        this.pendingDeletes = new Set()
+        this.replayOverflowed = false
+
+        try {
+          if (clear || (this.options.onReconnect === "replay" && overflowed)) {
+            if (overflowed) {
+              logger.warn("Cache: the replay queue overflowed during the outage, clearing the cache prefix instead")
+            }
+            await this.deleteMatching(`${this.options.prefix}*`)
+          } else if (this.options.onReconnect === "replay" && keys.length > 0) {
+            await withTimeout(client!.del(...keys), this.options.commandTimeout)
+          }
+        } catch (error) {
+          if (this.cache !== client) return
+          if (this.options.onReconnect === "replay") {
+            // Keep them for the end of this new outage
+            if (overflowed) this.replayOverflowed = true
+            keys.forEach((k) => this.queueDelete(k))
+          }
+          // Still unreachable: one warning for this new outage, and the probe (the outage never ended in between)
+          this.outage = false
+          this.enterOutage("reconnect", error)
+          return
         }
-        await this.deleteMatching(`${this.options.prefix}*`)
-      } else if (this.options.onReconnect === "replay" && keys.length > 0) {
-        await withTimeout(this.cache!.del(...keys), this.options.commandTimeout)
+
+        if (this.cache !== client) return
+        clear = false
+        if (this.pendingDeletes.size === 0 && !this.replayOverflowed) break
       }
-    } catch (error) {
-      this.enterOutage("reconnect", error)
-      if (this.options.onReconnect === "replay") {
-        // Keep them for the end of this new outage
-        if (overflowed) this.replayOverflowed = true
-        keys.forEach((k) => this.queueDelete(k))
-      }
+      this.outage = false
+      logger.info("Cache: Redis is back")
+    } finally {
+      if (this.cache === client) this.ending = false
     }
   }
 

@@ -34,101 +34,101 @@ export abstract class Controller extends Container {
     /**
      * Send 200 OK response with JSON data
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected ok(data: any): void {
-        this.res.status(HTTP_STATUS.OK).json(data);
+    protected ok(data: any): Response {
+        return this.res.status(HTTP_STATUS.OK).json(data);
     }
 
     /**
      * Send 201 Created response with JSON data
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected created(data: any): void {
-        this.res.status(HTTP_STATUS.CREATED).json(data);
+    protected created(data: any): Response {
+        return this.res.status(HTTP_STATUS.CREATED).json(data);
     }
 
     /**
      * Send 204 No Content response
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected noContent(): void {
-        this.res.status(HTTP_STATUS.NO_CONTENT).send('');
+    protected noContent(): Response {
+        return this.res.status(HTTP_STATUS.NO_CONTENT).send('');
     }
 
     /**
      * Send 400 Bad Request response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected badRequest(message: string): void {
-        this.res.status(HTTP_STATUS.BAD_REQUEST).json({ error: message });
+    protected badRequest(message: string): Response {
+        return this.res.status(HTTP_STATUS.BAD_REQUEST).json({ error: message });
     }
 
     /**
      * Send 401 Unauthorized response
      * @param {string} [message='Unauthorized'] - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected unauthorized(message: string = 'Unauthorized'): void {
-        this.res.status(HTTP_STATUS.UNAUTHORIZED).json({ error: message });
+    protected unauthorized(message: string = 'Unauthorized'): Response {
+        return this.res.status(HTTP_STATUS.UNAUTHORIZED).json({ error: message });
     }
 
     /**
      * Send 403 Forbidden response
      * @param {string} [message='Forbidden'] - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected forbidden(message: string = 'Forbidden'): void {
-        this.res.status(HTTP_STATUS.FORBIDDEN).json({ error: message });
+    protected forbidden(message: string = 'Forbidden'): Response {
+        return this.res.status(HTTP_STATUS.FORBIDDEN).json({ error: message });
     }
 
     /**
      * Send 404 Not Found response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected notFound(message: string): void {
-        this.res.status(HTTP_STATUS.NOT_FOUND).json({ error: message });
+    protected notFound(message: string): Response {
+        return this.res.status(HTTP_STATUS.NOT_FOUND).json({ error: message });
     }
 
     /**
      * Send 409 Conflict response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected conflict(message: string): void {
-        this.res.status(HTTP_STATUS.CONFLICT).json({ error: message });
+    protected conflict(message: string): Response {
+        return this.res.status(HTTP_STATUS.CONFLICT).json({ error: message });
     }
 
     /**
      * Send 422 Unprocessable Entity response
      * @param {any} errors - Validation errors
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected unprocessableEntity(errors: any): void {
-        this.res.status(HTTP_STATUS.UNPROCESSABLE_ENTITY).json({ errors });
+    protected unprocessableEntity(errors: any): Response {
+        return this.res.status(HTTP_STATUS.UNPROCESSABLE_ENTITY).json({ errors });
     }
 
     /**
      * Send 500 Internal Server Error response
      * @param {any} error - Error object
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected serverError(error: any): void {
+    protected serverError(error: any): Response {
         const message = error?.message || 'Internal Server Error';
-        this.res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ error: message });
+        return this.res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({ error: message });
     }
 
     /**
      * Send custom status code with JSON data
      * @param {number} statusCode - HTTP status code
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected respond(statusCode: number, data: any): void {
-        this.res.status(statusCode).json(data);
+    protected respond(statusCode: number, data: any): Response {
+        return this.res.status(statusCode).json(data);
     }
 
     /**
@@ -136,7 +136,7 @@ export abstract class Controller extends Container {
      * Requires SSR to be configured in LyraServer settings
      * @param {string} template - Template path (relative to templates directory)
      * @param {object} data - Data to pass to the template
-     * @returns {Promise<void>}
+     * @returns {Promise<Response>} - The response, once sent
      * @throws {Error} - If SSR is not configured or template engine is not installed
      * @example
      * // Configure SSR in server setup:
@@ -145,7 +145,7 @@ export abstract class Controller extends Container {
      * // Use in controller:
      * await this.render('pages/home.ejs', { title: 'Welcome', user: this.req.user })
      */
-    protected async render(template: string, data: object = {}): Promise<void> {
+    protected async render(template: string, data: object = {}): Promise<Response> {
         const renderer = TemplateRenderer.getInstance();
 
         if (!renderer.isConfigured()) {
@@ -167,6 +167,7 @@ export abstract class Controller extends Container {
                     this.res.on('finish', () => resolve());
                 }
             });
+            return this.res;
         } catch (error: any) {
             throw new Error(`Template rendering failed: ${error.message}`);
         }
@@ -178,7 +179,7 @@ export abstract class Controller extends Container {
      * @param {Response} res - Express response object
      * @param {string} template - Path to the template file (relative to templates directory)
      * @param {object} [data={}] - Data to pass to the template
-     * @returns {Promise<void>}
+     * @returns {Promise<Response>} - The response, once sent
      * @throws {Error} - If SSR is not configured or template rendering fails
      * @example
      * // In a static controller method:
@@ -186,7 +187,7 @@ export abstract class Controller extends Container {
      *   await Controller.renderStatic(res, 'pages/home.tsx', { title: 'Welcome' })
      * }
      */
-    static async renderStatic(res: Response, template: string, data: object = {}): Promise<void> {
+    static async renderStatic(res: Response, template: string, data: object = {}): Promise<Response> {
         const renderer = TemplateRenderer.getInstance();
 
         if (!renderer.isConfigured()) {
@@ -208,6 +209,7 @@ export abstract class Controller extends Container {
                     res.on('finish', () => resolve());
                 }
             });
+            return res;
         } catch (error: any) {
             throw new Error(`Template rendering failed: ${error.message}`);
         }
@@ -217,25 +219,25 @@ export abstract class Controller extends Container {
      * Redirect to a URL
      * @param {string} url - The URL to redirect to
      * @param {number} [statusCode=302] - HTTP redirect status code (default: 302 Found)
-     * @returns {void}
+     * @returns {Response} - The response
      * @example
      * this.redirect('https://example.com')
      * this.redirect('https://example.com/page', 301)
      */
-    protected redirect(url: string, statusCode: number = 302): void {
-        this.res.redirect(statusCode, url);
+    protected redirect(url: string, statusCode: number = 302): Response {
+        return this.res.redirect(statusCode, url);
     }
 
     /**
      * Redirect to a route path
      * @param {string} path - The route path to redirect to
      * @param {number} [statusCode=302] - HTTP redirect status code (default: 302 Found)
-     * @returns {void}
+     * @returns {Response} - The response
      * @example
      * this.redirectToPath('/users')
      * this.redirectToPath('/users/123', 301)
      */
-    protected redirectToPath(path: string, statusCode: number = 302): void {
-        this.res.redirect(statusCode, path);
+    protected redirectToPath(path: string, statusCode: number = 302): Response {
+        return this.res.redirect(statusCode, path);
     }
 }

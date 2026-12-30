@@ -28,75 +28,75 @@ export declare abstract class Controller extends Container {
     /**
      * Send 200 OK response with JSON data
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected ok(data: any): void;
+    protected ok(data: any): Response;
     /**
      * Send 201 Created response with JSON data
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected created(data: any): void;
+    protected created(data: any): Response;
     /**
      * Send 204 No Content response
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected noContent(): void;
+    protected noContent(): Response;
     /**
      * Send 400 Bad Request response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected badRequest(message: string): void;
+    protected badRequest(message: string): Response;
     /**
      * Send 401 Unauthorized response
      * @param {string} [message='Unauthorized'] - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected unauthorized(message?: string): void;
+    protected unauthorized(message?: string): Response;
     /**
      * Send 403 Forbidden response
      * @param {string} [message='Forbidden'] - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected forbidden(message?: string): void;
+    protected forbidden(message?: string): Response;
     /**
      * Send 404 Not Found response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected notFound(message: string): void;
+    protected notFound(message: string): Response;
     /**
      * Send 409 Conflict response
      * @param {string} message - Error message
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected conflict(message: string): void;
+    protected conflict(message: string): Response;
     /**
      * Send 422 Unprocessable Entity response
      * @param {any} errors - Validation errors
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected unprocessableEntity(errors: any): void;
+    protected unprocessableEntity(errors: any): Response;
     /**
      * Send 500 Internal Server Error response
      * @param {any} error - Error object
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected serverError(error: any): void;
+    protected serverError(error: any): Response;
     /**
      * Send custom status code with JSON data
      * @param {number} statusCode - HTTP status code
      * @param {any} data - Response data
-     * @returns {void}
+     * @returns {Response} - The response
      */
-    protected respond(statusCode: number, data: any): void;
+    protected respond(statusCode: number, data: any): Response;
     /**
      * Render a template with server-side rendering (SSR)
      * Requires SSR to be configured in LyraServer settings
      * @param {string} template - Template path (relative to templates directory)
      * @param {object} data - Data to pass to the template
-     * @returns {Promise<void>}
+     * @returns {Promise<Response>} - The response, once sent
      * @throws {Error} - If SSR is not configured or template engine is not installed
      * @example
      * // Configure SSR in server setup:
@@ -105,14 +105,14 @@ export declare abstract class Controller extends Container {
      * // Use in controller:
      * await this.render('pages/home.ejs', { title: 'Welcome', user: this.req.user })
      */
-    protected render(template: string, data?: object): Promise<void>;
+    protected render(template: string, data?: object): Promise<Response>;
     /**
      * Static render method for static controller methods
      * Allows rendering templates from static methods that don't have access to 'this'
      * @param {Response} res - Express response object
      * @param {string} template - Path to the template file (relative to templates directory)
      * @param {object} [data={}] - Data to pass to the template
-     * @returns {Promise<void>}
+     * @returns {Promise<Response>} - The response, once sent
      * @throws {Error} - If SSR is not configured or template rendering fails
      * @example
      * // In a static controller method:
@@ -120,25 +120,25 @@ export declare abstract class Controller extends Container {
      *   await Controller.renderStatic(res, 'pages/home.tsx', { title: 'Welcome' })
      * }
      */
-    static renderStatic(res: Response, template: string, data?: object): Promise<void>;
+    static renderStatic(res: Response, template: string, data?: object): Promise<Response>;
     /**
      * Redirect to a URL
      * @param {string} url - The URL to redirect to
      * @param {number} [statusCode=302] - HTTP redirect status code (default: 302 Found)
-     * @returns {void}
+     * @returns {Response} - The response
      * @example
      * this.redirect('https://example.com')
      * this.redirect('https://example.com/page', 301)
      */
-    protected redirect(url: string, statusCode?: number): void;
+    protected redirect(url: string, statusCode?: number): Response;
     /**
      * Redirect to a route path
      * @param {string} path - The route path to redirect to
      * @param {number} [statusCode=302] - HTTP redirect status code (default: 302 Found)
-     * @returns {void}
+     * @returns {Response} - The response
      * @example
      * this.redirectToPath('/users')
      * this.redirectToPath('/users/123', 301)
      */
-    protected redirectToPath(path: string, statusCode?: number): void;
+    protected redirectToPath(path: string, statusCode?: number): Response;
 }

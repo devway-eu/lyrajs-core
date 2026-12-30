@@ -21,7 +21,7 @@ export interface RateLimitOptions {
     statusCode?: number;   // HTTP status code (default: 429)
     keyGenerator?: (req: Request) => string; // Custom key generator
     skip?: (req: Request) => boolean; // Skip rate limiting for certain requests
-    handler?: (req: Request, res: Response) => void; // Custom handler when limit exceeded
+    handler?: (req: Request, res: Response) => void | Response; // Custom handler when limit exceeded
     /** Where counters are kept (default: in memory, per process). See RedisRateLimitStore. rateLimit() only. */
     store?: RateLimitStore;
     /** When the store fails (default "memory"). rateLimit() only. */

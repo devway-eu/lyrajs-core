@@ -69,8 +69,8 @@ beforeEach(() => {
 
 const warnings = () => logs.filter((l) => l.level === "warn")
 
-describe("I9: types (tsc)", () => {
-  it("tests/types/typedResults.types.ts compiles, and every @ts-expect-error is an error", () => {
+describe("I9 / I17: types (tsc)", () => {
+  it("tests/types/*.types.ts compile (typed results, handlers returning the response), every @ts-expect-error is an error", () => {
     const tsc = path.join(coreRoot, "node_modules", "typescript", "bin", "tsc")
     const result = spawnSync(process.execPath, [tsc, "-p", path.join(coreRoot, "tests", "types", "tsconfig.json")], {
       encoding: "utf8"

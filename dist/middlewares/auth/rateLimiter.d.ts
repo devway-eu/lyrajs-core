@@ -6,4 +6,4 @@
  * import { rateLimiter } from '@lyra-js/core'
  * app.use(rateLimiter)
  */
-export declare const rateLimiter: (req: import("../../index.js").Request, res: import("../../index.js").Response, next: import("../../index.js").NextFunction) => Promise<void>;
+export declare const rateLimiter: (req: import("../../index.js").Request, res: import("../../index.js").Response, next: import("../../index.js").NextFunction) => Promise<void | import("../../index.js").Response>;

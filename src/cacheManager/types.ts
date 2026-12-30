@@ -1,4 +1,6 @@
-export type KeyBuilderType = (...args: (string | number | null | undefined)[]) => string
+export type KeyBuilderArgs = (string | number | null | undefined)[]
+
+export type KeyBuilderType = (...args: KeyBuilderArgs) => string
 
 export interface CacheSchemaEntry {
   keyBuilder: KeyBuilderType
