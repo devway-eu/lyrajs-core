@@ -1,7 +1,7 @@
 import * as dotenv from "dotenv"
-import mysql from "mysql2/promise"
 
 import { LyraConsole } from "@/core/console/LyraConsole"
+import { createDatabasePool } from "@/core/orm/connectionOptions"
 import { MigrationSquasher } from "@/core/orm/migration/squasher/MigrationSquasher"
 
 dotenv.config()
@@ -23,7 +23,7 @@ export class SquashMigrationCommand {
     const toArg = args.find(arg => arg.startsWith("--to="))
     const targetVersion = toArg ? toArg.split("=")[1] : undefined
 
-    const connection = mysql.createPool({
+    const connection = createDatabasePool({
       host: process.env.DB_HOST,
       port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
       user: process.env.DB_USER,

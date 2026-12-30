@@ -160,6 +160,18 @@ database:
 keeps the default of 10. Any other value (`0`, `2.5`, `thirty`) stops the app at startup with an error naming
 `pool_size`. Keep it under the server's `max_connections`, counting every process of the app.
 
+**MySQL 8 connection** (`socket_path`, `ssl`, `allow_public_key_retrieval`, 2.7.0): MySQL 8's default authentication
+needs a secure connection until the server has cached the password, so after each restart a plain TCP connection is
+refused. Set one of them (MariaDB needs none):
+
+```yaml
+database:
+  # ...
+  socket_path: "%env(DB_SOCKET_PATH)%"   # e.g. /var/run/mysqld/mysqld.sock, app and database on the same machine
+  ssl: "%env(DB_SSL)%"                   # true, or { ca: "certs/db-ca.pem", reject_unauthorized: true }
+  allow_public_key_retrieval: "%env(DB_ALLOW_PUBLIC_KEY_RETRIEVAL)%"  # true: plain TCP, key spoofable on the path
+```
+
 ### 8. Authentication & Authorization
 - **JWT Authentication** - Token generation and validation
 - **Role-Based Access Control (RBAC)** - Route protection based on user roles

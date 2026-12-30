@@ -1,5 +1,6 @@
 export * from "../console/LyraConsole"
 export * from "./Criteria"
+export * from "./connectionOptions"
 export * from "./Database"
 export * from "./DataFormatter"
 export * from "./decorator"

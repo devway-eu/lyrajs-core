@@ -1,6 +1,6 @@
 import * as dotenv from "dotenv";
-import mysql from "mysql2/promise";
 import { LyraConsole } from "../../console/LyraConsole.js";
+import { createDatabasePool } from "../../orm/connectionOptions.js";
 dotenv.config();
 /**
  * CreateDatabaseCommand class
@@ -15,7 +15,7 @@ export class CreateDatabaseCommand {
      */
     async execute() {
         var _a;
-        const connection = mysql.createPool({
+        const connection = createDatabasePool({
             host: process.env.DB_HOST,
             port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
             user: process.env.DB_USER,

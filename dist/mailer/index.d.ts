@@ -7,7 +7,7 @@ export { verifyMailerConnection };
  * Supports queuing multiple emails for batch sending
  */
 declare class Mailer {
-    protected transporter: import("nodemailer").Transporter<import("nodemailer/lib/smtp-transport").SentMessageInfo, import("nodemailer/lib/smtp-transport").Options>;
+    protected transporter: import("nodemailer/lib/mailer").default<import("nodemailer/lib/smtp-transport").SMTPSentMessageInfo, import("nodemailer/lib/smtp-transport").SMTPTransportOptions>;
     protected mails: Mail[];
     /**
      * Creates a new Mailer instance
@@ -27,7 +27,7 @@ declare class Mailer {
      * Sends a mail
      * @returns nodemailer's info (messageId, accepted, rejected, envelope...)
      */
-    send(mail: Mail): Promise<import("nodemailer/lib/smtp-transport").SentMessageInfo>;
+    send(mail: Mail): Promise<import("nodemailer/lib/smtp-transport").SMTPSentMessageInfo>;
     /**
      * Adds an email to the queue for bulk sending
      * @param {Mail} email - Mail object to queue

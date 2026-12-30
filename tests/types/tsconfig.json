@@ -4,5 +4,5 @@
     "noEmit": true,
     "rootDir": "../.."
   },
-  "include": ["./typedResults.types.ts", "./responses.types.ts"]
+  "include": ["./typedResults.types.ts", "./responses.types.ts", "./connection.types.ts"]
 }

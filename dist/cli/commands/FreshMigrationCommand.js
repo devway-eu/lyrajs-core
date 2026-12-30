@@ -1,5 +1,5 @@
 import * as dotenv from "dotenv";
-import mysql from "mysql2/promise";
+import { createDatabasePool } from "../../orm/connectionOptions.js";
 import { MigrationExecutor } from "../../orm/migration/executor/MigrationExecutor.js";
 import { db } from "../../orm/index.js";
 dotenv.config();
@@ -30,7 +30,7 @@ export class FreshMigrationCommand {
             console.log(`To proceed, run: ${CYAN}npx maestro migration:fresh --force${RESET}\n`);
             return;
         }
-        const connection = mysql.createPool({
+        const connection = createDatabasePool({
             host: process.env.DB_HOST,
             port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
             user: process.env.DB_USER,

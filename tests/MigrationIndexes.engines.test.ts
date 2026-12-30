@@ -16,6 +16,7 @@ import { SchemaIntrospector } from "../src/orm/migration/introspector/SchemaIntr
 import { DatabaseSchema } from "../src/orm/migration/interfaces/DatabaseSchema.ts"
 import { EntitySchemaBuilder } from "../src/orm/migration/builder/EntitySchemaBuilder.ts"
 import { Column, Table } from "../src/orm/decorator/index.ts"
+import { primeAuthCacheBefore } from "./helpers/engines.ts"
 import { enterTmpProject } from "./helpers/tmpProject.ts"
 import type { IndexDefinition, TableDefinition } from "../src/orm/migration/interfaces/types.ts"
 
@@ -171,6 +172,8 @@ const columnSnapshot = async (connection: Any, tables: string[]) => {
   )) as Any
   return rows.map((r: Any) => ({ ...r, extra: String(r.extra).replace(/DEFAULT_GENERATED\s*/i, "").trim() }))
 }
+
+primeAuthCacheBefore(urls)
 
 for (const url of urls) {
   describe(`F12 on ${url.replace(/\/\/[^@]*@/, "//")}`, () => {

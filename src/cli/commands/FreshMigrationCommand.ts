@@ -1,7 +1,7 @@
 import * as dotenv from "dotenv"
-import mysql from "mysql2/promise"
 
 import { LyraConsole } from "@/core/console/LyraConsole"
+import { createDatabasePool } from "@/core/orm/connectionOptions"
 import { MigrationExecutor } from "@/core/orm/migration/executor/MigrationExecutor"
 import { db } from "@/core/orm"
 
@@ -37,7 +37,7 @@ export class FreshMigrationCommand {
       return
     }
 
-    const connection = mysql.createPool({
+    const connection = createDatabasePool({
       host: process.env.DB_HOST,
       port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
       user: process.env.DB_USER,

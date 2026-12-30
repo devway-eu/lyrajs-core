@@ -13,6 +13,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`generated: "uuid7"`** - Time-ordered UUIDs (RFC 9562 v7): random v4 keys scatter inserts across InnoDB's clustered
   index, which slows inserts and bloats pages on large tables. To list in LYRAJS_IMPROVEMENT.md.
 
+## [2.7.0]
+
+### Security
+- **Vulnerable dependencies (F31)** - `nodemailer` ^8.0.7 → **^10.1.4** and `mysql2` ^3.14.1 → **^3.27.0**: every
+  `nodemailer` below 10.1.4 has advisories (high among them: header / address parsing that let crafted values add
+  recipients or headers, CRLF in `List-*` comments, quadratic parsers); `mysql2` up to 3.24.6 allows SQL injection
+  under the `NO_BACKSLASH_ESCAPES` SQL mode, and older 3.x leaked the password through an auth plugin downgrade.
+  `npm audit --omit=dev` lists no high or critical issue left. The public API of `Mail` / `mailer.send()` is
+  unchanged: nodemailer 9's change (TLS checked when *fetching* remote content: attachment URLs, OAuth2) and 10's
+  (Node.js 20 or newer, own TypeScript types) don't touch the SMTP options or message fields LyraJS uses. Checked
+  with a real email through a test SMTP (display-name sender, Reply-To, Cc / Bcc, HTML + text, List-Unsubscribe with
+  one-click Post, priority, PDF attachment from a Buffer, SMTP AUTH). `@types/nodemailer` dropped (nodemailer ships
+  its types; `Transporter` is now typed as an SMTP transport, `mailer.send()` answers `SMTPSentMessageInfo`).
+
+### Added
+- **`socket_path`, `ssl` and `allow_public_key_retrieval` in `config/database.yaml`** - mysql2 3.26+ refuses to fetch
+  MySQL 8's RSA public key over a plain TCP connection, which MySQL 8's default authentication
+  (`caching_sha2_password`) needs until the server has cached the password: **after each MySQL 8 restart, an app
+  connecting over plain TCP is refused** (`PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`) until something logs in through TLS or
+  the socket. MariaDB and MySQL 5.7 aren't concerned. Use one of:
+  - `socket_path: "%env(DB_SOCKET_PATH)%"` - the server's Unix socket, when the app and the database share a machine
+    (the socket counts as secure: no TLS, no key retrieval needed; `host` / `port` are then unused). The best set-up.
+  - `ssl: "%env(DB_SSL)%"` - `true` (certificate checked against Node's CAs) or `{ ca: "path/to/ca.pem",
+    reject_unauthorized: true }`.
+  - `allow_public_key_retrieval: "%env(DB_ALLOW_PUBLIC_KEY_RETRIEVAL)%"` - `true` accepts that someone on the network
+    path could substitute the key and recover the password. Default `false` (mysql2's).
+  Empty values (unset env variables) mean "not set"; a wrong value (`ssl: on`, an unreadable CA file, an unknown `ssl`
+  key) stops the app at startup naming the setting. The refused connection's error now ends with a hint naming the
+  three settings. The same options apply to Maestro's commands that open their own pool (`make:migration`,
+  `migration:fresh`, `migration:squash`, `create:database`, `show:backups`, `restore:backup`, `cleanup:backups`). `createDatabasePool()`,
+  `resolveConnectionOptions()`, `addConnectionHint()` and `DatabaseConnectionOptions` exported. Template:
+  `database.yaml` documents the three keys, `.env.example` has them empty.
+
+### Changed
+- **MariaDB: JSON values computed in SQL arrive decoded** - With mysql2 3.24+ (what apps already resolved from
+  `^3.14.1` since its release), `JSON_EXTRACT(...)` and other JSON-typed expressions are decoded on MariaDB as they
+  always were on MySQL (`1`, not `"1"`); JSON columns were already decoded by LyraJS (F30). `JSON_UNQUOTE(...)` is
+  still text on both.
+
+### Upgrade
+- **MySQL 8 apps**: set one of `socket_path`, `ssl` or `allow_public_key_retrieval` (above), or the first start after
+  a database restart fails. Apps whose lock file already resolved mysql2 3.26+ (e.g. after `npm audit fix`) have the
+  problem today and only connect while the server's cache is warm. Nothing else changes for apps.
+  Thinknaps (already resolves mysql2 3.27.0 inside the core, so concerned today): on MySQL 8, add `socket_path` (API
+  and database on the same machine) or `ssl` to its `config/database.yaml` and the variable to its `.env` files; no
+  code change (its `mysql2` dependency is only used for `mysql.escape` in `BackupService`).
+
 ## [2.6.2] - 2026-12-30
 
 ### Added

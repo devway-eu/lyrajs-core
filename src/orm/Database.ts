@@ -1,6 +1,6 @@
-import mysql from "mysql2/promise"
-
 import { DatabaseConfig } from "@/core/config"
+
+import { createDatabasePool } from "./connectionOptions"
 
 const DEFAULT_POOL_SIZE = 10
 
@@ -29,20 +29,24 @@ const dbConfig = new DatabaseConfig().getConfig()
 /**
  * MySQL database connection pool
  * Configured from database.yaml settings with connection pooling enabled (pool_size connections, default 10)
- * Features keep-alive connections and unlimited queue for reliability
+ * Features keep-alive connections and unlimited queue for reliability. socket_path, ssl and
+ * allow_public_key_retrieval set how it reaches the server (see createDatabasePool)
  * @example
  * import { db } from '@lyra-js/core'
  * const [rows] = await db.query('SELECT * FROM users WHERE id = ?', [userId])
  */
-export const db = mysql.createPool({
-  host: dbConfig.host,
-  port: dbConfig.port ? Number(dbConfig.port) : 3306,
-  user: dbConfig.user,
-  password: dbConfig.password,
-  database: dbConfig.name,
-  waitForConnections: true,
-  connectionLimit: resolvePoolSize(dbConfig.pool_size),
-  queueLimit: 0,
-  enableKeepAlive: true,
-  keepAliveInitialDelay: 0
-})
+export const db = createDatabasePool(
+  {
+    host: dbConfig.host,
+    port: dbConfig.port ? Number(dbConfig.port) : 3306,
+    user: dbConfig.user,
+    password: dbConfig.password,
+    database: dbConfig.name,
+    waitForConnections: true,
+    connectionLimit: resolvePoolSize(dbConfig.pool_size),
+    queueLimit: 0,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 0
+  },
+  dbConfig
+)

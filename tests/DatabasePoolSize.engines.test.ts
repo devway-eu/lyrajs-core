@@ -3,6 +3,7 @@ import * as assert from "node:assert"
 import fs from "node:fs"
 import path from "node:path"
 
+import { primeAuthCacheBefore } from "./helpers/engines.ts"
 import { enterTmpProject } from "./helpers/tmpProject.ts"
 
 /**
@@ -18,6 +19,8 @@ const urls = (process.env.LYRA_TEST_DB_URLS || "")
 
 let leave: () => void
 let copy = 0
+
+primeAuthCacheBefore(urls)
 
 if (urls.length > 0) {
   before(() => {

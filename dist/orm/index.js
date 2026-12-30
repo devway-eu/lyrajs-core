@@ -1,5 +1,6 @@
 export * from "../console/LyraConsole.js";
 export * from "./Criteria.js";
+export * from "./connectionOptions.js";
 export * from "./Database.js";
 export * from "./DataFormatter.js";
 export * from "./decorator/index.js";

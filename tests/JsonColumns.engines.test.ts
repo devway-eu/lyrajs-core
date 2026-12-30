@@ -6,6 +6,7 @@ import path from "node:path"
 
 import mysql from "mysql2/promise"
 
+import { primeAuthCacheBefore } from "./helpers/engines.ts"
 import { enterTmpProject } from "./helpers/tmpProject.ts"
 
 /**
@@ -39,6 +40,8 @@ class Author {
   id = 0
   metadata: unknown = null
 }
+
+primeAuthCacheBefore(urls)
 
 if (urls.length > 0) {
   before(async () => {
@@ -128,11 +131,12 @@ for (const url of urls) {
       assert.deepStrictEqual(sets, [[{ metadata: { a: 1 } }], [{ m: [1, 2] }]])
     })
 
-    it("computed values are not covered: JSON_EXTRACT is text on MariaDB, decoded on MySQL", async () => {
+    it("computed values are left to mysql2: JSON_EXTRACT decoded on MySQL and MariaDB (mysql2 >= 3.24)", async () => {
       const row = await new QueryBuilder()
         .raw("SELECT JSON_EXTRACT(metadata, '$.a') AS x FROM book WHERE id = 1", [])
         .fetchOne()
-      assert.deepStrictEqual(row, { x: /mariadb/i.test(version) ? "1" : 1 })
+      // mysql2 reads MariaDB's extended metadata (format=json) since 3.24; before, MariaDB answered the text "1"
+      assert.deepStrictEqual(row, { x: 1 })
       // JSON_UNQUOTE(JSON_EXTRACT(...)) is text on both
       const unquoted = await new QueryBuilder()
         .raw("SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.a')) AS x FROM book WHERE id = 1", [])

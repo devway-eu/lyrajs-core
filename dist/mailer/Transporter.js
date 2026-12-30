@@ -10,7 +10,7 @@ const { host, port, user, pass } = config;
  * import { Transporter } from '@lyra-js/core'
  * await Transporter.sendMail({ from, to, subject, html })
  */
-export const Transporter = nodemailer.createTransport({
+const options = {
     host,
     port: Number(port),
     secure: Number(port) === 465,
@@ -22,7 +22,8 @@ export const Transporter = nodemailer.createTransport({
     connectionTimeout: 10000, // 10 seconds
     greetingTimeout: 10000, // 10 seconds
     socketTimeout: 10000, // 10 seconds
-});
+};
+export const Transporter = nodemailer.createTransport(options);
 /**
  * Verify SMTP connection
  * Useful for testing configuration on startup

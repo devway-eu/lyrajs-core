@@ -1,4 +1,3 @@
-import mysql from "mysql2/promise";
 /**
  * Connections the pool may open, from `pool_size` in database.yaml (usually `"%env(DB_POOL_SIZE)%"`)
  * Missing or empty (an unset env variable reads as "") means the default, 10. Any other value must be a positive
@@ -11,9 +10,10 @@ export declare function resolvePoolSize(value: unknown): number;
 /**
  * MySQL database connection pool
  * Configured from database.yaml settings with connection pooling enabled (pool_size connections, default 10)
- * Features keep-alive connections and unlimited queue for reliability
+ * Features keep-alive connections and unlimited queue for reliability. socket_path, ssl and
+ * allow_public_key_retrieval set how it reaches the server (see createDatabasePool)
  * @example
  * import { db } from '@lyra-js/core'
  * const [rows] = await db.query('SELECT * FROM users WHERE id = ?', [userId])
  */
-export declare const db: mysql.Pool;
+export declare const db: import("mysql2/promise").Pool;
